@@ -898,11 +898,10 @@ Error HidlComposer::setLayerZOrder(Display display, Layer layer, uint32_t z) {
     return Error::NONE;
 }
 
-Error HidlComposer::setLayerClass(Display display, Layer layer, uint32_t layerClass) {
-    mWriter.selectDisplay(display);
-    mWriter.selectLayer(layer);
-    mWriter.vendor800_1(layerClass);
-    return Error::NONE;
+Error HidlComposer::setLayerClass(Display, Layer, uint32_t) {
+    // Only used for the Asus FOD layer classes (persist.sys.phh.fod.asus).
+    // It needs a vendor command missing from the stock HIDL CommandWriter.
+    return Error::UNSUPPORTED;
 }
 
 Error HidlComposer::execute() {
