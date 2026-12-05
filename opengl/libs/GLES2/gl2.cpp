@@ -328,6 +328,14 @@ void glGetInteger64v(GLenum pname, GLint64 * data) {
  *   `precision mediump float`, so e.g. the SDF circle shader sees radius 0
  *   and draws nothing. Uniform block members are promoted to highp.
  *
+ * - Adreno 3xx: glLinkProgram() effectively hangs (minutes, in libsc-a3xx.so) on
+ *   if/else-if chains nested one level deeper per branch. Firefox WebRender's
+ *   cs_svg_filter_node shader picks one of ~47 filters through a chain 32 levels
+ *   deep; linking never finished, so Firefox killed its GPU process on every
+ *   page with an SVG filter. Long chains that test one input against distinct
+ *   constants are flattened (see shader_rewrite.cpp): that shader then links
+ *   in ~7 s, once, after which Firefox reuses its cached program binary.
+ *
  * Each rewrite only happens when the current driver needs it.
  */
 
@@ -352,6 +360,7 @@ enum : int {
     kQuirkExternalEssl3 = 1 << 0,
     kQuirkFlattenDoWhile = 1 << 1,
     kQuirkHighpUniformBlocks = 1 << 2,
+    kQuirkFlattenIfChains = 1 << 3,
 };
 
 static int shaderSourceQuirks() {
@@ -370,9 +379,9 @@ static int shaderSourceQuirks() {
                   "rewriting it to GL_OES_EGL_image_external");
         }
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
-            q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks;
-            ALOGI("glShaderSource: %s, flattening do-while(false) blocks, "
-                  "promoting uniform block members to highp", renderer);
+            q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains;
+            ALOGI("glShaderSource: %s, flattening do-while(false) blocks and long "
+                  "if/else chains, promoting uniform block members to highp", renderer);
         }
         state.store(q, std::memory_order_relaxed);
     }
@@ -396,21 +405,23 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
                                                    : strlen(string[i]));
     };
 
-    bool hasEssl3 = false, hasFalse = false, hasUniform = false;
+    bool hasEssl3 = false, hasFalse = false, hasUniform = false, hasElse = false;
     for (GLsizei i = 0; i < count; i++) {
         const std::string_view p = piece(i);
         hasEssl3 = hasEssl3 || p.find(kEssl3) != std::string_view::npos;
         hasFalse = hasFalse || p.find("false") != std::string_view::npos;
         hasUniform = hasUniform || p.find("uniform") != std::string_view::npos;
+        hasElse = hasElse || p.find("else") != std::string_view::npos;
     }
-    if (!hasEssl3 && !hasFalse && !hasUniform) {
+    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse) {
         return __glShaderSource(shader, count, string, length);
     }
     const int quirks = shaderSourceQuirks();
     const bool essl3 = hasEssl3 && (quirks & kQuirkExternalEssl3);
     const bool flatten = hasFalse && (quirks & kQuirkFlattenDoWhile);
     const bool highp = hasUniform && (quirks & kQuirkHighpUniformBlocks);
-    if (!essl3 && !flatten && !highp) {
+    const bool chains = hasElse && (quirks & kQuirkFlattenIfChains);
+    if (!essl3 && !flatten && !highp && !chains) {
         return __glShaderSource(shader, count, string, length);
     }
 
@@ -428,6 +439,12 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     }
     if (flatten) {
         android::gles::flattenTrivialDoWhile(src);
+    }
+    if (chains) {
+        // Inserts text: after the offset-preserving rewrites above.
+        if (const size_t n = android::gles::flattenIfElseChains(src)) {
+            ALOGI("glShaderSource: flattened %zu long if/else chain(s) in shader %u", n, shader);
+        }
     }
     if (highp) {
         // Last: it inserts text, the rewrites above rely on unchanged offsets.

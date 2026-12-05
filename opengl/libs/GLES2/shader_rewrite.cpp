@@ -18,6 +18,8 @@
 
 #include <ctype.h>
 
+#include <algorithm>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -25,6 +27,11 @@ namespace android {
 namespace gles {
 
 namespace {
+
+// flattenIfElseChains(): chains shorter than this are left alone (they compile fine), and the
+// rewrite is repeated at most this many times for chains nested inside rewritten ones.
+constexpr size_t kMinChainLength = 8;
+constexpr int kMaxChainPasses = 8;
 
 struct Token {
     std::string_view text;
@@ -386,6 +393,306 @@ size_t promoteUniformBlockPrecision(std::string& src) {
         src.replace(e->begin, e->end - e->begin, e->text);
     }
     return edits.size();
+}
+
+namespace {
+
+// A chain of `if (c0) s0 else if (c1) s1 ... [else d]`, in either spelling: `else if` or
+// `else { if ... }` (glsl-optimizer writes the latter, nesting one level deeper per branch).
+struct ChainBranch {
+    size_t condFirst; // first token inside the condition's parentheses
+    size_t condLast;  // the closing ')' of the condition
+    int then;         // statement node run when the condition holds
+    int ifNode;       // the If node that tests this condition
+};
+
+// Is node an empty statement (a lone ';', which glsl-optimizer leaves after blocks)?
+bool isEmptyStatement(const std::vector<Token>& t, const std::vector<Node>& nodes, int idx) {
+    const Node& n = nodes[idx];
+    return n.kind == Kind::Simple && n.last - n.first == 1 && t[n.first].text == ";";
+}
+
+// If the else-branch `idx` is just another if statement, returns that If node, else -1.
+int elseIf(const std::vector<Token>& t, const std::vector<Node>& nodes, int idx) {
+    if (nodes[idx].kind == Kind::If) return idx;
+    if (nodes[idx].kind != Kind::Block) return -1;
+    int found = -1;
+    for (int k : nodes[idx].kids) {
+        if (isEmptyStatement(t, nodes, k)) continue;
+        if (found >= 0 || nodes[k].kind != Kind::If) return -1;
+        found = k;
+    }
+    return found;
+}
+
+// Collects the chain that starts at If node `idx`; `def` receives the final else statement or -1.
+void chainOf(const std::vector<Token>& t, const std::vector<Node>& nodes, int idx,
+             std::vector<ChainBranch>& out, int& def) {
+    def = -1;
+    for (int cur = idx;;) {
+        const Node& n = nodes[cur];
+        out.push_back({n.first + 2, nodes[n.a].first - 1, n.a, cur});
+        if (n.b < 0) return;
+        const int next = elseIf(t, nodes, n.b);
+        if (next < 0) {
+            def = n.b;
+            return;
+        }
+        cur = next;
+    }
+}
+
+bool isIntLiteral(std::string_view v) {
+    size_t n = v.size();
+    if (n > 1 && (v[n - 1] == 'u' || v[n - 1] == 'U')) n--;
+    if (n == 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!isdigit(static_cast<unsigned char>(v[i]))) return false;
+    }
+    return true;
+}
+
+std::string_view intValue(std::string_view v) {
+    if (!v.empty() && (v.back() == 'u' || v.back() == 'U')) v.remove_suffix(1);
+    while (v.size() > 1 && v.front() == '0') v.remove_prefix(1);
+    return v;
+}
+
+// Index of the ')' matching the '(' at token i, or `last` if there is none before it.
+size_t matchingParen(const std::vector<Token>& t, size_t i, size_t last) {
+    int d = 0;
+    for (size_t j = i; j < last; j++) {
+        if (t[j].text == "(") d++;
+        if (t[j].text == ")" && --d == 0) return j;
+    }
+    return last;
+}
+
+// Matches a condition of the form `X == 1 || X == 2 || ...` (any parenthesization) where X is
+// one read-only variable (an input or uniform, optionally swizzled, e.g. `vKind.y`) and every
+// right-hand side is an integer literal. Appends the literals' values to `values` and sets
+// `expr` (which must stay the same across calls for one chain). Returns false on any other form.
+bool equalityDisjunction(const std::vector<Token>& t, size_t first, size_t last,
+                         const std::set<std::string_view>& readOnly, std::string_view& expr,
+                         std::vector<std::string_view>& values) {
+    while (last - first >= 2 && t[first].text == "(" && matchingParen(t, first, last) == last - 1) {
+        first++;
+        last--;
+    }
+    // Split at top-level `||` (the tokenizer emits it as two '|' tokens).
+    int d = 0;
+    for (size_t j = first; j + 1 < last; j++) {
+        const std::string_view v = t[j].text;
+        if (v == "(") d++;
+        if (v == ")") d--;
+        if (d == 0 && v == "|" && t[j + 1].text == "|" && t[j + 1].begin == t[j].end) {
+            return equalityDisjunction(t, first, j, readOnly, expr, values) &&
+                   equalityDisjunction(t, j + 2, last, readOnly, expr, values);
+        }
+    }
+    // A single comparison: X == L or L == X (the tokenizer emits `==` as two '=' tokens).
+    if (last - first != 4 || t[first + 1].text != "=" || t[first + 2].text != "=" ||
+        t[first + 2].begin != t[first + 1].end) {
+        return false;
+    }
+    std::string_view x = t[first].text, lit = t[first + 3].text;
+    if (isIntLiteral(x)) std::swap(x, lit);
+    if (!isIntLiteral(lit) || x.empty() || isdigit(static_cast<unsigned char>(x[0]))) return false;
+    const std::string_view base = x.substr(0, x.find('.'));
+    if (readOnly.count(base) == 0) return false;
+    if (expr.empty()) expr = x;
+    if (x != expr) return false;
+    values.push_back(lit);
+    return true;
+}
+
+// Builds `X == v` / `X >= lo && X <= hi` terms covering exactly the given integer literals
+// (all of one type: the suffix of the first, if any, is kept), joined with `||`.
+std::string rangeCondition(std::string_view expr, const std::vector<std::string_view>& literals) {
+    std::vector<unsigned long long> v;
+    for (std::string_view l : literals) v.push_back(std::stoull(std::string(intValue(l))));
+    std::sort(v.begin(), v.end());
+    const std::string_view first = literals.front();
+    const std::string suffix =
+            (first.back() == 'u' || first.back() == 'U') ? std::string(1, first.back()) : "";
+    std::string out;
+    for (size_t i = 0; i < v.size();) {
+        size_t j = i;
+        while (j + 1 < v.size() && v[j + 1] == v[j] + 1) j++;
+        if (!out.empty()) out += " || ";
+        if (i == j) {
+            out += "(" + std::string(expr) + " == " + std::to_string(v[i]) + suffix + ")";
+        } else {
+            out += "(" + std::string(expr) + " >= " + std::to_string(v[i]) + suffix + " && " +
+                    std::string(expr) + " <= " + std::to_string(v[j]) + suffix + ")";
+        }
+        i = j + 1;
+    }
+    return out;
+}
+
+// Names declared at global scope as inputs or uniforms: shaders cannot write them, so a branch
+// body can never change the value a later condition reads.
+std::set<std::string_view> readOnlyGlobals(const std::vector<Token>& t) {
+    std::set<std::string_view> names;
+    int braces = 0, parens = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        const std::string_view v = t[i].text;
+        if (v == "{") braces++;
+        if (v == "}") braces--;
+        if (v == "(") parens++;
+        if (v == ")") parens--;
+        if (braces != 0 || parens != 0) continue;
+        if (v != "in" && v != "uniform" && v != "varying" && v != "attribute") continue;
+        // Declarators up to ';': the identifier before each ',', ';', '[' or '='.
+        int depth = 0;
+        size_t j = i + 1;
+        for (; j < t.size() && t[j].text != ";"; j++) {
+            const std::string_view x = t[j].text;
+            if (x == "{") break; // interface block: members are not handled
+            if (x == "(" || x == "[") depth++;
+            if (x == ")" || x == "]") depth--;
+            if (depth == 0 && j + 1 < t.size()) {
+                const std::string_view nx = t[j + 1].text;
+                if ((nx == "," || nx == ";" || nx == "[" || nx == "=") &&
+                    (isalpha(static_cast<unsigned char>(x[0])) || x[0] == '_')) {
+                    names.insert(x);
+                }
+            }
+        }
+        i = j;
+    }
+    return names;
+}
+
+struct ChainEdit {
+    size_t begin;
+    size_t end;
+    std::string text;
+};
+
+// Plans the rewrite of every outermost eligible chain under node `idx` (not descending into a
+// chain that gets rewritten; its inner chains are handled by the next pass).
+void planChains(const std::string& src, const std::vector<Token>& t,
+                const std::vector<Node>& nodes, const std::set<std::string_view>& readOnly,
+                int idx, std::vector<ChainEdit>& edits) {
+    const Node& n = nodes[idx];
+    auto text = [&](int node) {
+        const Node& m = nodes[node];
+        return src.substr(t[m.first].begin, t[m.last - 1].end - t[m.first].begin);
+    };
+    switch (n.kind) {
+        case Kind::If: {
+            std::vector<ChainBranch> br;
+            int def = -1;
+            chainOf(t, nodes, idx, br, def);
+            const size_t total = br.size() + (def >= 0 ? 1 : 0);
+            // Longest prefix of `X == literal` branches with pairwise distinct literals.
+            std::string_view expr;
+            std::vector<std::string_view> values;
+            size_t prefix = 0;
+            for (; prefix < br.size(); prefix++) {
+                const size_t before = values.size();
+                std::string_view e = expr;
+                if (!equalityDisjunction(t, br[prefix].condFirst, br[prefix].condLast, readOnly, e,
+                                         values)) {
+                    values.resize(before);
+                    break;
+                }
+                bool distinct = true;
+                for (size_t a = before; a < values.size() && distinct; a++) {
+                    for (size_t b = 0; b < a; b++) {
+                        if (intValue(values[a]) == intValue(values[b])) distinct = false;
+                    }
+                }
+                if (!distinct) {
+                    values.resize(before);
+                    break;
+                }
+                expr = e;
+            }
+            // The outer If spans the whole chain: every later branch is nested in its else.
+            const size_t lastTok = n.last;
+            const std::string_view whole = std::string_view(src).substr(
+                    t[n.first].begin, t[lastTok - 1].end - t[n.first].begin);
+            if (total >= kMinChainLength && prefix >= 2 &&
+                whole.find('#') == std::string_view::npos) {
+                // Prefix branches are mutually exclusive and read only a value no body can
+                // change, so they can run as independent ifs; the rest of the chain runs only
+                // when none of them matched, exactly as before.
+                std::string out;
+                for (size_t k = 0; k < prefix; k++) {
+                    out += "if (";
+                    out += src.substr(t[br[k].condFirst].begin,
+                                      t[br[k].condLast - 1].end - t[br[k].condFirst].begin);
+                    out += ") ";
+                    out += text(br[k].then);
+                    out += "\n";
+                }
+                int rest = -1;
+                if (prefix < br.size()) rest = br[prefix].ifNode;
+                else if (def >= 0) rest = def;
+                if (rest >= 0) {
+                    // Range checks: a long list of comparisons here costs the linker seconds.
+                    out += "if (!(";
+                    out += rangeCondition(expr, values);
+                    out += ")) {\n";
+                    out += text(rest);
+                    out += "\n}\n";
+                }
+                edits.push_back({t[n.first].begin, t[lastTok - 1].end, std::move(out)});
+                return;
+            }
+            planChains(src, t, nodes, readOnly, n.a, edits);
+            if (n.b >= 0) planChains(src, t, nodes, readOnly, n.b, edits);
+            break;
+        }
+        case Kind::Loop:
+        case Kind::Do:
+            planChains(src, t, nodes, readOnly, n.a, edits);
+            break;
+        case Kind::Block:
+            for (int k : n.kids) planChains(src, t, nodes, readOnly, k, edits);
+            break;
+        default:
+            break;
+    }
+}
+
+} // namespace
+
+size_t flattenIfElseChains(std::string& src) {
+    size_t total = 0;
+    for (int pass = 0; pass < kMaxChainPasses; pass++) {
+        const std::vector<Token> t = tokenize(src);
+        const std::set<std::string_view> readOnly = readOnlyGlobals(t);
+        if (readOnly.empty()) return total;
+        std::vector<Node> nodes;
+        std::vector<ChainEdit> edits;
+        int depth = 0;
+        for (size_t i = 0; i < t.size();) {
+            const std::string_view v = t[i].text;
+            if (v == "{" && depth == 0 && i > 0 && t[i - 1].text == ")") {
+                Parser p(t, nodes);
+                p.i = i;
+                int body = p.statement(0);
+                if (body < 0) return total; // unexpected syntax: stop rewriting
+                planChains(src, t, nodes, readOnly, body, edits);
+                i = p.i;
+                continue;
+            }
+            if (v == "{") depth++;
+            if (v == "}") depth--;
+            i++;
+        }
+        if (edits.empty()) break;
+        // Edits never overlap (outermost chains only) and are in source order.
+        for (auto e = edits.rbegin(); e != edits.rend(); ++e) {
+            src.replace(e->begin, e->end - e->begin, e->text);
+        }
+        total += edits.size();
+    }
+    return total;
 }
 
 } // namespace gles

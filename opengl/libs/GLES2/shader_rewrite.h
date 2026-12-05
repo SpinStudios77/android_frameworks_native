@@ -44,5 +44,21 @@ size_t flattenTrivialDoWhile(std::string& src);
  */
 size_t promoteUniformBlockPrecision(std::string& src);
 
+/*
+ * Flattens long if/else-if chains (8+ branches, in either `else if` or the
+ * `else { if ... }` spelling glsl-optimizer emits) whose leading conditions all
+ * compare one input or uniform against distinct integer literals, e.g.
+ * `if (kind == 0 || kind == 1) A else if (kind == 2) B else C`, into
+ * `if (kind == 0 || kind == 1) A  if (kind == 2) B  if (!(kind == 0 || kind == 1 || kind == 2)) C`.
+ * Those conditions are mutually exclusive and no branch can change the value
+ * they read, so the result is the same; the nesting depth drops from one level
+ * per branch to two. The part of a chain after its last such branch is kept,
+ * guarded by the negated conditions, and is itself flattened on the next pass.
+ *
+ * Returns the number of chains rewritten. Sources that do not parse are left
+ * untouched; text is inserted, so run this after offset-preserving rewrites.
+ */
+size_t flattenIfElseChains(std::string& src);
+
 } // namespace gles
 } // namespace android
