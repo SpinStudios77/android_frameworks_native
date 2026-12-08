@@ -1018,7 +1018,7 @@ void API_ENTRY(glFramebufferTexture)(GLenum target, GLenum attachment, GLuint te
 void API_ENTRY(glPrimitiveBoundingBox)(GLfloat minX, GLfloat minY, GLfloat minZ, GLfloat minW, GLfloat maxX, GLfloat maxY, GLfloat maxZ, GLfloat maxW) {
     CALL_GL_API(glPrimitiveBoundingBox, minX, minY, minZ, minW, maxX, maxY, maxZ, maxW);
 }
-GLenum API_ENTRY(glGetGraphicsResetStatus)(void) {
+GLenum API_ENTRY(__glGetGraphicsResetStatus)(void) {
     CALL_GL_API_RETURN(glGetGraphicsResetStatus);
 }
 void API_ENTRY(glReadnPixels)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, void *data) {

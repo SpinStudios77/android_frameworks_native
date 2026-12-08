@@ -307,6 +307,72 @@ void glGetInteger64v(GLenum pname, GLint64 * data) {
 }
 
 /*
+ * glGetGraphicsResetStatus() (core, EXT and KHR) is wrapped because the Adreno 3xx
+ * driver advertises GL_EXT_robustness but refuses robust contexts
+ * (EGL_EXT_create_context_robustness attributes fail with EGL_BAD_ATTRIBUTE). On the
+ * plain context apps fall back to, its glGetGraphicsResetStatusEXT() returns garbage
+ * (e.g. 0x8cdfc3f). Firefox treats any non-zero value as a GPU reset and kills its
+ * WebGL contexts about a second after creating them, which breaks WebGL on every
+ * site (and Cloudflare's checks, which need WebGL, loop forever).
+ * Only the four values the spec allows are passed through; anything else is
+ * reported as GL_NO_ERROR (no reset).
+ */
+
+extern "C" {
+    GLenum __glGetGraphicsResetStatus(void);
+    GLenum __glGetGraphicsResetStatusEXT(void);
+    GLenum __glGetGraphicsResetStatusKHR(void);
+}
+
+/**
+ * @brief Keeps a reset status only if it is one of the values the GL spec defines.
+ * @param status value returned by the driver.
+ * @return status if it is GL_NO_ERROR, GUILTY, INNOCENT or UNKNOWN_CONTEXT_RESET;
+ *         GL_NO_ERROR otherwise.
+ */
+static GLenum sanitizeResetStatus(GLenum status) {
+    switch (status) {
+        case GL_NO_ERROR:
+        case 0x8253: /* GL_GUILTY_CONTEXT_RESET */
+        case 0x8254: /* GL_INNOCENT_CONTEXT_RESET */
+        case 0x8255: /* GL_UNKNOWN_CONTEXT_RESET */
+            return status;
+        default: {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                ALOGW("glGetGraphicsResetStatus: driver returned invalid value 0x%x, "
+                      "reporting GL_NO_ERROR", status);
+            }
+            return GL_NO_ERROR;
+        }
+    }
+}
+
+/**
+ * @brief Core glGetGraphicsResetStatus() with the driver's answer sanitized.
+ * @return a valid reset status (see sanitizeResetStatus()).
+ */
+GLenum glGetGraphicsResetStatus(void) {
+    return sanitizeResetStatus(__glGetGraphicsResetStatus());
+}
+
+/**
+ * @brief glGetGraphicsResetStatusEXT() with the driver's answer sanitized.
+ * @return a valid reset status (see sanitizeResetStatus()).
+ */
+GLenum glGetGraphicsResetStatusEXT(void) {
+    return sanitizeResetStatus(__glGetGraphicsResetStatusEXT());
+}
+
+/**
+ * @brief glGetGraphicsResetStatusKHR() with the driver's answer sanitized.
+ * @return a valid reset status (see sanitizeResetStatus()).
+ */
+GLenum glGetGraphicsResetStatusKHR(void) {
+    return sanitizeResetStatus(__glGetGraphicsResetStatusKHR());
+}
+
+/*
  * glShaderSource() is wrapped to work around shader compiler bugs of old drivers:
  *
  * - Drivers that support external textures in GLSL ES 3.00 shaders but only

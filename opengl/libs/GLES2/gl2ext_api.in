@@ -37,7 +37,7 @@ void API_ENTRY(glGetPointervKHR)(GLenum pname, void **params) {
 void API_ENTRY(glMaxShaderCompilerThreadsKHR)(GLuint count) {
     CALL_GL_API(glMaxShaderCompilerThreadsKHR, count);
 }
-GLenum API_ENTRY(glGetGraphicsResetStatusKHR)(void) {
+GLenum API_ENTRY(__glGetGraphicsResetStatusKHR)(void) {
     CALL_GL_API_RETURN(glGetGraphicsResetStatusKHR);
 }
 void API_ENTRY(glReadnPixelsKHR)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, void *data) {
@@ -547,7 +547,7 @@ void API_ENTRY(glPrimitiveBoundingBoxEXT)(GLfloat minX, GLfloat minY, GLfloat mi
 void API_ENTRY(glRasterSamplesEXT)(GLuint samples, GLboolean fixedsamplelocations) {
     CALL_GL_API(glRasterSamplesEXT, samples, fixedsamplelocations);
 }
-GLenum API_ENTRY(glGetGraphicsResetStatusEXT)(void) {
+GLenum API_ENTRY(__glGetGraphicsResetStatusEXT)(void) {
     CALL_GL_API_RETURN(glGetGraphicsResetStatusEXT);
 }
 void API_ENTRY(glReadnPixelsEXT)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLsizei bufSize, void *data) {
