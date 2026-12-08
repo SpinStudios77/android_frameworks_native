@@ -445,6 +445,10 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         if (const size_t n = android::gles::flattenIfElseChains(src)) {
             ALOGI("glShaderSource: flattened %zu long if/else chain(s) in shader %u", n, shader);
         }
+        // Same Adreno 3xx linker cost: the 6-way SetSat sort in WebRender's SVG filter shader.
+        if (const size_t n = android::gles::simplifySortedSaturation(src)) {
+            ALOGI("glShaderSource: simplified %zu SetSat expansion(s) in shader %u", n, shader);
+        }
     }
     if (highp) {
         // Last: it inserts text, the rewrites above rely on unchanged offsets.

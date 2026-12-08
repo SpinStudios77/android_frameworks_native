@@ -60,5 +60,20 @@ size_t promoteUniformBlockPrecision(std::string& src);
  */
 size_t flattenIfElseChains(std::string& src);
 
+/*
+ * Replaces the 6-way branch expansion of the W3C compositing SetSat(C, s)
+ * function that glsl-optimizer emits for Firefox WebRender's SVG filter shader
+ * (sort the channels into min/mid/max, then max -> s, mid -> (mid - min) * s /
+ * (max - min), min -> 0, all -> 0 when max == min) with its branch-free form
+ * (C - min) * s / (max - min). The statement is only replaced when its tokens,
+ * with every variable renamed in order of first appearance, match the known
+ * expansion exactly, so any other code is left alone. Each expansion costs the
+ * Adreno 3xx linker about 2 s.
+ *
+ * Returns the number of statements replaced. Text is inserted, so run this
+ * after offset-preserving rewrites.
+ */
+size_t simplifySortedSaturation(std::string& src);
+
 } // namespace gles
 } // namespace android

@@ -19,6 +19,7 @@
 #include <ctype.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <set>
 #include <string_view>
 #include <vector>
@@ -693,6 +694,169 @@ size_t flattenIfElseChains(std::string& src) {
         total += edits.size();
     }
     return total;
+}
+
+namespace {
+
+// Signature of the SetSat expansion in WebRender's cs_svg_filter_node (Firefox 13x-16x):
+// FNV-1a 64 of its normalized tokens (see normalizedHash()) and its token count.
+constexpr uint64_t kSetSatHash = 0xc522b3a82b3a3c15ull;
+constexpr size_t kSetSatTokens = 788;
+
+/**
+ * @brief  Is this token kept as-is by normalizedHash() (keyword, type, builtin or literal)?
+ * @param  v token text.
+ * @return true if the token is not a renamable identifier.
+ */
+bool isFixedToken(std::string_view v) {
+    static const std::set<std::string_view> kKeep = {
+            "if",   "else", "float", "int",  "bool", "highp", "mediump", "lowp",
+            "vec2", "vec3", "vec4",  "true", "false", "min",  "max",     "return"};
+    if (v.empty()) return true;
+    const unsigned char c = static_cast<unsigned char>(v[0]);
+    if (isdigit(c) || c == '.') return true;          // numeric literal
+    if (!isalpha(c) && c != '_') return true;         // punctuation / operator
+    return kKeep.count(v) != 0;
+}
+
+/**
+ * @brief  Hash a token range with identifiers renamed $0, $1, ... in order of first appearance
+ *         (swizzles after the first '.' kept) and tokens joined by single spaces.
+ * @param  t tokens.
+ * @param  first first token of the range.
+ * @param  last one past the last token.
+ * @return FNV-1a 64-bit hash of the normalized text.
+ */
+uint64_t normalizedHash(const std::vector<Token>& t, size_t first, size_t last) {
+    std::vector<std::string_view> names;
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&](std::string_view s) {
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 0x100000001b3ull;
+        }
+    };
+    for (size_t k = first; k < last; k++) {
+        if (k > first) mix(" ");
+        const std::string_view v = t[k].text;
+        if (isFixedToken(v)) {
+            mix(v);
+            continue;
+        }
+        const size_t dot = v.find('.');
+        const std::string_view base = v.substr(0, dot);
+        size_t id = std::find(names.begin(), names.end(), base) - names.begin();
+        if (id == names.size()) names.push_back(base);
+        mix("$");
+        mix(std::to_string(id));
+        if (dot != std::string_view::npos) mix(v.substr(dot));
+    }
+    return h;
+}
+
+struct SatEdit {
+    size_t begin;
+    size_t end;
+    std::string text;
+};
+
+/**
+ * @brief  Collect SetSat expansions under a node and plan their replacement.
+ * @param  src shader source.
+ * @param  t tokens.
+ * @param  nodes parsed statements.
+ * @param  idx node to inspect.
+ * @param  edits receives the planned replacements (outermost matches only).
+ * @return nothing.
+ */
+void planSetSat(const std::string& src, const std::vector<Token>& t,
+                const std::vector<Node>& nodes, int idx, std::vector<SatEdit>& edits) {
+    const Node& n = nodes[idx];
+    switch (n.kind) {
+        case Kind::If: {
+            // `if ( ( V.y > = V.x ) )`: the tokenizer splits `>=`.
+            const size_t f = n.first;
+            if (n.last - f == kSetSatTokens && t[f + 1].text == "(" && t[f + 2].text == "(" &&
+                t[f + 4].text == ">" && t[f + 5].text == "=") {
+                const std::string_view a = t[f + 3].text, b = t[f + 6].text;
+                const size_t dot = a.size() >= 2 ? a.size() - 2 : 0;
+                if (a.size() > 2 && a.substr(dot) == ".y" && b.size() == a.size() &&
+                    b.substr(0, dot) == a.substr(0, dot) && b.substr(dot) == ".x" &&
+                    normalizedHash(t, n.first, n.last) == kSetSatHash) {
+                    const std::string v(a.substr(0, dot));
+                    // Target: first `T.x = 0.0 ;`. Saturation: `* S ) /` in a mid formula.
+                    std::string target, sat;
+                    for (size_t k = n.first; k + 3 < n.last && target.empty(); k++) {
+                        const std::string_view x = t[k].text;
+                        if (x.size() > 2 && x.substr(x.size() - 2) == ".x" && t[k + 1].text == "=" &&
+                            t[k + 2].text == "0.0" && t[k + 3].text == ";") {
+                            target = std::string(x.substr(0, x.size() - 2));
+                        }
+                    }
+                    for (size_t k = n.first; k + 3 < n.last && sat.empty(); k++) {
+                        if (t[k].text == "*" && t[k + 2].text == ")" && t[k + 3].text == "/") {
+                            sat = std::string(t[k + 1].text);
+                        }
+                    }
+                    if (!target.empty() && !sat.empty()) {
+                        std::string out = "{\n";
+                        out += "  highp float ss_mn = min(" + v + ".x, min(" + v + ".y, " + v + ".z));\n";
+                        out += "  highp float ss_mx = max(" + v + ".x, max(" + v + ".y, " + v + ".z));\n";
+                        out += "  if ((ss_mn < ss_mx)) {\n";
+                        out += "    " + target + " = (((" + v + ".xyz - ss_mn) * " + sat +
+                               ") / (ss_mx - ss_mn));\n";
+                        out += "  } else {\n";
+                        out += "    " + target + " = vec3(0.0, 0.0, 0.0);\n";
+                        out += "  }\n}";
+                        edits.push_back({t[n.first].begin, t[n.last - 1].end, std::move(out)});
+                        return;
+                    }
+                }
+            }
+            planSetSat(src, t, nodes, n.a, edits);
+            if (n.b >= 0) planSetSat(src, t, nodes, n.b, edits);
+            break;
+        }
+        case Kind::Loop:
+        case Kind::Do:
+            planSetSat(src, t, nodes, n.a, edits);
+            break;
+        case Kind::Block:
+            for (int k : n.kids) planSetSat(src, t, nodes, k, edits);
+            break;
+        default:
+            break;
+    }
+}
+
+} // namespace
+
+size_t simplifySortedSaturation(std::string& src) {
+    if (src.find(">=") == std::string::npos) return 0;
+    const std::vector<Token> t = tokenize(src);
+    std::vector<Node> nodes;
+    std::vector<SatEdit> edits;
+    int depth = 0;
+    for (size_t i = 0; i < t.size();) {
+        const std::string_view v = t[i].text;
+        if (v == "{" && depth == 0 && i > 0 && t[i - 1].text == ")") {
+            Parser p(t, nodes);
+            p.i = i;
+            int body = p.statement(0);
+            if (body < 0) return 0; // unexpected syntax: leave the source alone
+            planSetSat(src, t, nodes, body, edits);
+            i = p.i;
+            continue;
+        }
+        if (v == "{") depth++;
+        if (v == "}") depth--;
+        i++;
+    }
+    // Matches never overlap and are in source order.
+    for (auto e = edits.rbegin(); e != edits.rend(); ++e) {
+        src.replace(e->begin, e->end - e->begin, e->text);
+    }
+    return edits.size();
 }
 
 } // namespace gles
