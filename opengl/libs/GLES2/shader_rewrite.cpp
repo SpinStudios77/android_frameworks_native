@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <set>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace android {
@@ -33,6 +34,9 @@ namespace {
 // rewrite is repeated at most this many times for chains nested inside rewritten ones.
 constexpr size_t kMinChainLength = 8;
 constexpr int kMaxChainPasses = 8;
+
+// poolVertexLiterals(): vertex shaders with fewer different float literals are left alone.
+constexpr size_t kMinPooledLiterals = 20;
 
 struct Token {
     std::string_view text;
@@ -857,6 +861,77 @@ size_t simplifySortedSaturation(std::string& src) {
         src.replace(e->begin, e->end - e->begin, e->text);
     }
     return edits.size();
+}
+
+namespace {
+
+/**
+ * @brief  Is this token a plain decimal float literal (digits, a point, digits)?
+ * @param  v token text.
+ * @return true for e.g. "0.2126"; false for integers, exponents, suffixes and identifiers.
+ */
+bool isPlainFloatLiteral(std::string_view v) {
+    size_t points = 0;
+    for (char c : v) {
+        if (c == '.') {
+            points++;
+        } else if (!isdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return points == 1 && v.size() >= 3 && v.front() != '.' && v.back() != '.';
+}
+
+} // namespace
+
+size_t poolVertexLiterals(std::string& src) {
+    if (src.find("gl_Position") == std::string::npos || src.find("#version 3") == std::string::npos ||
+        src.find("litpool_") != std::string::npos) {
+        return 0;
+    }
+    const std::vector<Token> t = tokenize(src);
+    size_t body = 0; // main()'s opening brace
+    for (size_t i = 0; i + 4 < t.size() && body == 0; i++) {
+        if (t[i].text != "void" || t[i + 1].text != "main" || t[i + 2].text != "(") continue;
+        const size_t close = t[i + 3].text == "void" ? i + 4 : i + 3; // main() or main(void)
+        if (close + 1 < t.size() && t[close].text == ")" && t[close + 1].text == "{") body = close + 1;
+    }
+    if (body == 0) return 0;
+
+    // Literals of main(), in order of appearance; each value gets one table element.
+    std::vector<std::string_view> values;
+    std::vector<std::pair<size_t, size_t>> uses; // token, element
+    int depth = 0;
+    for (size_t i = body; i < t.size(); i++) {
+        const std::string_view v = t[i].text;
+        if (v == "{") depth++;
+        if (v == "}" && --depth == 0) break;
+        if (v == "const") return 0; // its initializer has to stay a constant expression
+        if (!isPlainFloatLiteral(v) || v == "0.0" || v == "1.0") continue;
+        const size_t e = std::find(values.begin(), values.end(), v) - values.begin();
+        if (e == values.size()) values.push_back(v);
+        uses.push_back({i, e});
+    }
+    if (depth != 0 || values.size() < kMinPooledLiterals) return 0;
+
+    std::string tables;
+    for (size_t e = 0; e < values.size(); e += 4) {
+        tables += "\n  highp vec4 litpool_" + std::to_string(e / 4) + " = vec4(";
+        for (size_t k = e; k < e + 4; k++) {
+            if (k > e) tables += ", ";
+            tables += k < values.size() ? values[k] : std::string_view("0.0");
+        }
+        tables += ");";
+    }
+    // Back to front, so that the remaining offsets stay valid; `values` points into src, so all
+    // text is built before the first change.
+    for (auto u = uses.rbegin(); u != uses.rend(); ++u) {
+        const Token& tok = t[u->first];
+        src.replace(tok.begin, tok.end - tok.begin,
+                    "litpool_" + std::to_string(u->second / 4) + "." + "xyzw"[u->second % 4]);
+    }
+    src.insert(t[body].end, tables);
+    return uses.size();
 }
 
 } // namespace gles

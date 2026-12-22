@@ -400,7 +400,12 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  *   deep; linking never finished, so Firefox killed its GPU process on every
  *   page with an SVG filter. Long chains that test one input against distinct
  *   constants are flattened (see shader_rewrite.cpp): that shader then links
- *   in ~7 s, once, after which Firefox reuses its cached program binary.
+ *   in ~5 s, once, after which the driver finds it in the app's shader cache.
+ *
+ * - Adreno 3xx: vertex shaders with many different float literals get some of them
+ *   mixed up. In WebRender's ps_quad_blend that gave the CSS filters grayscale(),
+ *   saturate() and hue-rotate() wrong colours. The literals are moved into local
+ *   tables (see shader_rewrite.cpp), which the compiler handles correctly.
  *
  * Each rewrite only happens when the current driver needs it.
  */
@@ -427,6 +432,7 @@ enum : int {
     kQuirkFlattenDoWhile = 1 << 1,
     kQuirkHighpUniformBlocks = 1 << 2,
     kQuirkFlattenIfChains = 1 << 3,
+    kQuirkPoolVertexLiterals = 1 << 4,
 };
 
 static int shaderSourceQuirks() {
@@ -445,9 +451,11 @@ static int shaderSourceQuirks() {
                   "rewriting it to GL_OES_EGL_image_external");
         }
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
-            q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains;
+            q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
+                    kQuirkPoolVertexLiterals;
             ALOGI("glShaderSource: %s, flattening do-while(false) blocks and long "
-                  "if/else chains, promoting uniform block members to highp", renderer);
+                  "if/else chains, promoting uniform block members to highp, pooling "
+                  "vertex shader literals", renderer);
         }
         state.store(q, std::memory_order_relaxed);
     }
@@ -472,14 +480,16 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     };
 
     bool hasEssl3 = false, hasFalse = false, hasUniform = false, hasElse = false;
+    bool hasPosition = false;
     for (GLsizei i = 0; i < count; i++) {
         const std::string_view p = piece(i);
         hasEssl3 = hasEssl3 || p.find(kEssl3) != std::string_view::npos;
         hasFalse = hasFalse || p.find("false") != std::string_view::npos;
         hasUniform = hasUniform || p.find("uniform") != std::string_view::npos;
         hasElse = hasElse || p.find("else") != std::string_view::npos;
+        hasPosition = hasPosition || p.find("gl_Position") != std::string_view::npos;
     }
-    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse) {
+    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse && !hasPosition) {
         return __glShaderSource(shader, count, string, length);
     }
     const int quirks = shaderSourceQuirks();
@@ -487,7 +497,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     const bool flatten = hasFalse && (quirks & kQuirkFlattenDoWhile);
     const bool highp = hasUniform && (quirks & kQuirkHighpUniformBlocks);
     const bool chains = hasElse && (quirks & kQuirkFlattenIfChains);
-    if (!essl3 && !flatten && !highp && !chains) {
+    const bool pool = hasPosition && (quirks & kQuirkPoolVertexLiterals);
+    if (!essl3 && !flatten && !highp && !chains && !pool) {
         return __glShaderSource(shader, count, string, length);
     }
 
@@ -514,6 +525,11 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         // Same Adreno 3xx linker cost: the 6-way SetSat sort in WebRender's SVG filter shader.
         if (const size_t n = android::gles::simplifySortedSaturation(src)) {
             ALOGI("glShaderSource: simplified %zu SetSat expansion(s) in shader %u", n, shader);
+        }
+    }
+    if (pool) {
+        if (const size_t n = android::gles::poolVertexLiterals(src)) {
+            ALOGI("glShaderSource: moved %zu float literals into tables in shader %u", n, shader);
         }
     }
     if (highp) {

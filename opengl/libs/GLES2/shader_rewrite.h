@@ -75,5 +75,21 @@ size_t flattenIfElseChains(std::string& src);
  */
 size_t simplifySortedSaturation(std::string& src);
 
+/*
+ * Moves the float literals of a GLSL ES 3.00+ vertex shader's main() into local
+ * vec4 tables at its start (`highp vec4 litpool_0 = vec4(0.2126, 0.7874, ...);`,
+ * used as `litpool_0.x`) when it has 20 or more different ones besides 0.0 and
+ * 1.0. The values stay the same. The Adreno 3xx compiler mixes up literals in
+ * such shaders: Firefox WebRender's ps_quad_blend builds a colour matrix per CSS
+ * filter in the branches of an if/else chain, and single elements of the
+ * grayscale, saturate and hue-rotate matrices came out wrong (e.g. 0.289 instead
+ * of 0.0722). The tables must not be const, or the literals are folded back.
+ *
+ * Returns the number of literals moved. Other shaders, and sources that do not
+ * parse, are left untouched; text is inserted, so run this after
+ * offset-preserving rewrites.
+ */
+size_t poolVertexLiterals(std::string& src);
+
 } // namespace gles
 } // namespace android
