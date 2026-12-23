@@ -407,6 +407,11 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  *   saturate() and hue-rotate() wrong colours. The literals are moved into local
  *   tables (see shader_rewrite.cpp), which the compiler handles correctly.
  *
+ * - Adreno 3xx: floatBitsToUint() always gives 0. PPSSPP rounds gl_Position.w with
+ *   it, so every 3D object of a game ended up far outside the screen and only the
+ *   background colour was left. The calls are replaced with functions that go
+ *   through floatBitsToInt(), which works (see shader_rewrite.cpp).
+ *
  * Each rewrite only happens when the current driver needs it.
  */
 
@@ -433,6 +438,7 @@ enum : int {
     kQuirkHighpUniformBlocks = 1 << 2,
     kQuirkFlattenIfChains = 1 << 3,
     kQuirkPoolVertexLiterals = 1 << 4,
+    kQuirkFloatBitsToUint = 1 << 5,
 };
 
 static int shaderSourceQuirks() {
@@ -452,10 +458,10 @@ static int shaderSourceQuirks() {
         }
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
             q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
-                    kQuirkPoolVertexLiterals;
+                    kQuirkPoolVertexLiterals | kQuirkFloatBitsToUint;
             ALOGI("glShaderSource: %s, flattening do-while(false) blocks and long "
                   "if/else chains, promoting uniform block members to highp, pooling "
-                  "vertex shader literals", renderer);
+                  "vertex shader literals, replacing floatBitsToUint()", renderer);
         }
         state.store(q, std::memory_order_relaxed);
     }
@@ -480,7 +486,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     };
 
     bool hasEssl3 = false, hasFalse = false, hasUniform = false, hasElse = false;
-    bool hasPosition = false;
+    bool hasPosition = false, hasBitsToUint = false;
     for (GLsizei i = 0; i < count; i++) {
         const std::string_view p = piece(i);
         hasEssl3 = hasEssl3 || p.find(kEssl3) != std::string_view::npos;
@@ -488,8 +494,9 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         hasUniform = hasUniform || p.find("uniform") != std::string_view::npos;
         hasElse = hasElse || p.find("else") != std::string_view::npos;
         hasPosition = hasPosition || p.find("gl_Position") != std::string_view::npos;
+        hasBitsToUint = hasBitsToUint || p.find("floatBitsToUint") != std::string_view::npos;
     }
-    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse && !hasPosition) {
+    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint) {
         return __glShaderSource(shader, count, string, length);
     }
     const int quirks = shaderSourceQuirks();
@@ -498,7 +505,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     const bool highp = hasUniform && (quirks & kQuirkHighpUniformBlocks);
     const bool chains = hasElse && (quirks & kQuirkFlattenIfChains);
     const bool pool = hasPosition && (quirks & kQuirkPoolVertexLiterals);
-    if (!essl3 && !flatten && !highp && !chains && !pool) {
+    const bool bits = hasBitsToUint && (quirks & kQuirkFloatBitsToUint);
+    if (!essl3 && !flatten && !highp && !chains && !pool && !bits) {
         return __glShaderSource(shader, count, string, length);
     }
 
@@ -533,8 +541,11 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         }
     }
     if (highp) {
-        // Last: it inserts text, the rewrites above rely on unchanged offsets.
+        // It inserts text, the rewrites above rely on unchanged offsets.
         android::gles::promoteUniformBlockPrecision(src);
+    }
+    if (bits) {
+        android::gles::replaceFloatBitsToUint(src);
     }
     const GLchar* ptr = src.c_str();
     const GLint len = static_cast<GLint>(src.size());

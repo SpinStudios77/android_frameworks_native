@@ -91,5 +91,19 @@ size_t simplifySortedSaturation(std::string& src);
  */
 size_t poolVertexLiterals(std::string& src);
 
+/*
+ * Replaces the calls of floatBitsToUint() in a GLSL ES 3.00+ shader with calls of
+ * lineage_floatBitsToUint(), overloaded functions that are added in front of the
+ * shader's first statement and go through floatBitsToInt(): converting an int to a
+ * uint keeps its bits, so the result is the same. The Adreno 3xx compiler accepts
+ * floatBitsToUint(), but its result is 0; PPSSPP rounds gl_Position.w with it, so no
+ * 3D object of a game was visible.
+ *
+ * Returns the number of calls replaced. Shaders without a safe place for the
+ * functions are left untouched; text is inserted, so run this after
+ * offset-preserving rewrites.
+ */
+size_t replaceFloatBitsToUint(std::string& src);
+
 } // namespace gles
 } // namespace android

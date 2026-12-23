@@ -934,5 +934,83 @@ size_t poolVertexLiterals(std::string& src) {
     return uses.size();
 }
 
+namespace {
+
+/**
+ * @brief  Find where global functions can be added: before the first statement, after every
+ *         #extension directive (those have to come first) and outside of #if blocks
+ * @param  src shader source
+ * @param  end offset of the shader's first token that isn't a preprocessor directive
+ * @return offset of a line start, or npos if there is no such place
+ */
+size_t globalScopeStart(const std::string& src, size_t end) {
+    size_t place = std::string::npos;
+    int depth = 0; // open #if blocks
+    size_t i = 0;
+    while (i < end) {
+        if (src.compare(i, 2, "//") == 0) {
+            while (i < end && src[i] != '\n') i++;
+        } else if (src.compare(i, 2, "/*") == 0) {
+            const size_t e = src.find("*/", i + 2);
+            i = (e == std::string::npos) ? end : e + 2;
+        } else if (src[i] == '#') {
+            const size_t start = i;
+            while (i < end && src[i] != '\n') {
+                if (src[i] == '\\' && i + 1 < end && src[i + 1] == '\n') i++;
+                i++;
+            }
+            std::string_view line = std::string_view(src).substr(start + 1, i - start - 1);
+            while (!line.empty() && isspace(static_cast<unsigned char>(line.front()))) {
+                line.remove_prefix(1);
+            }
+            if (line.compare(0, 2, "if") == 0) depth++; // #if, #ifdef, #ifndef
+            if (line.compare(0, 5, "endif") == 0) depth--;
+            if (line.compare(0, 9, "extension") == 0) place = std::string::npos;
+            // The line after a directive outside of all #if blocks is a possible place.
+            if (depth == 0 && i < end) place = i + 1;
+        } else {
+            i++;
+        }
+    }
+    return depth >= 0 ? place : std::string::npos;
+}
+
+} // namespace
+
+size_t replaceFloatBitsToUint(std::string& src) {
+    static constexpr char kName[] = "floatBitsToUint";
+    static constexpr size_t kLen = sizeof(kName) - 1;
+    static constexpr char kPrefix[] = "lineage_";
+    static constexpr char kFunctions[] =
+            "highp uint lineage_floatBitsToUint(highp float v) { return uint(floatBitsToInt(v)); } "
+            "highp uvec2 lineage_floatBitsToUint(highp vec2 v) { return uvec2(floatBitsToInt(v)); } "
+            "highp uvec3 lineage_floatBitsToUint(highp vec3 v) { return uvec3(floatBitsToInt(v)); } "
+            "highp uvec4 lineage_floatBitsToUint(highp vec4 v) { return uvec4(floatBitsToInt(v)); }\n";
+
+    if (src.find(kName) == std::string::npos || src.find("#version 3") == std::string::npos ||
+        src.find("lineage_floatBitsToUint") != std::string::npos) {
+        return 0;
+    }
+    const std::vector<Token> t = tokenize(src);
+    if (t.empty()) return 0;
+    const size_t place = globalScopeStart(src, t[0].begin);
+    if (place == std::string::npos) return 0;
+
+    // Whole words everywhere behind that place, so that calls in macros are found too (in
+    // comments it makes no difference). Back to front: the remaining offsets stay valid.
+    auto isWord = [&](size_t i) {
+        return i < src.size() && (isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_');
+    };
+    std::vector<size_t> calls;
+    for (size_t p = src.find(kName); p != std::string::npos; p = src.find(kName, p + kLen)) {
+        if ((p > 0 && isWord(p - 1)) || isWord(p + kLen)) continue;
+        if (p < place) return 0; // used in a macro in front of the functions
+        calls.push_back(p);
+    }
+    for (auto p = calls.rbegin(); p != calls.rend(); ++p) src.insert(*p, kPrefix);
+    if (!calls.empty()) src.insert(place, kFunctions);
+    return calls.size();
+}
+
 } // namespace gles
 } // namespace android
