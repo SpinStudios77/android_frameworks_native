@@ -16,6 +16,13 @@
 
 #include "egl_object.h"
 
+#include <GLES2/gl2ext.h>
+#include <cutils/properties.h>
+#include <fcntl.h>
+#include <private/android_filesystem_config.h>
+#include <string.h>
+#include <unistd.h>
+
 #include <sstream>
 
 namespace android {
@@ -305,6 +312,36 @@ void egl_context_t::onLooseCurrent() {
     draw = nullptr;
 }
 
+/**
+ * @brief  Whether this app shall be able to use ASTC textures if the GPU can't read them. libGLESv2
+ *         then converts them to ETC2, see GLES2/astc_emulation.h.
+ * @return true for apps, if the device has set debug.gles.astc_emulation. Those that choose between
+ *         formats themselves are left out, because the ones that the GPU can read are better for
+ *         them: the Play Store, which delivers the textures that fit the device, and browsers.
+ */
+static bool wantsAstcEmulation() {
+#if defined(__ARM_NEON) // the converter is written for it
+    static constexpr const char* kChoosers[] = {"com.android.vending", "com.android.chrome",
+                                                "org.chromium.", "org.mozilla."};
+    if (getuid() % AID_USER_OFFSET < AID_APP_START ||
+        !property_get_bool("debug.gles.astc_emulation", false)) {
+        return false;
+    }
+    char name[128] = {};
+    const int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, name, sizeof(name) - 1) < 0) name[0] = 0;
+        close(fd);
+    }
+    for (const char* chooser : kChoosers) {
+        if (!strncmp(name, chooser, strlen(chooser))) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 void egl_context_t::onMakeCurrent(EGLSurface draw, EGLSurface read) {
     this->read = read;
     this->draw = draw;
@@ -344,6 +381,18 @@ void egl_context_t::onMakeCurrent(EGLSurface draw, EGLSurface read) {
         f = (__eglMustCastToProperFunctionPointerType*)&gEGLImpl.hooks[version]
                     ->gl.glPopGroupMarkerEXT;
         if (*f != gl_noop) *f = gl_noop;
+    }
+
+    static constexpr char kAstc[] = "GL_KHR_texture_compression_astc_ldr";
+    if (version == egl_connection_t::GLESv2_INDEX && gl_extensions.find(kAstc) == std::string::npos) {
+        // ETC2 textures, which ASTC ones are converted to, are a part of OpenGL ES 3.0.
+        const char* name = (const char*)gEGLImpl.hooks[version]->gl.glGetString(GL_VERSION);
+        static const bool wanted = wantsAstcEmulation();
+        if (wanted && name && !strncmp(name, "OpenGL ES 3", strlen("OpenGL ES 3"))) {
+            if (gl_extensions.back() != ' ') gl_extensions += ' ';
+            gl_extensions += kAstc;
+            offers_astc = true;
+        }
     }
 
     // tokenize the supported extensions for the glGetStringi() wrapper

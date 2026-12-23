@@ -115,6 +115,19 @@ GLint egl_get_num_extensions_for_current_context() {
     return (GLint)c->tokenized_gl_extensions.size();
 }
 
+/**
+ * @brief  Whether the current context's extensions contain GL_KHR_texture_compression_astc_ldr although
+ *         the driver doesn't have it (see egl_context_t::onMakeCurrent())
+ * @return true if so; libGLESv2 has to convert such textures then
+ */
+bool egl_offers_astc_to_current_context() {
+    EGLContext context = egl_tls_t::getContext();
+    if (context == EGL_NO_CONTEXT) return false;
+
+    const egl_context_t* const c = get_context(context);
+    return c != nullptr && c->offers_astc;
+}
+
 egl_connection_t* egl_get_connection() {
     return &gEGLImpl;
 }

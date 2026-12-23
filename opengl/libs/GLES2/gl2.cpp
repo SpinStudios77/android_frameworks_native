@@ -27,6 +27,7 @@
 #include <cutils/properties.h>
 
 #include "../hooks.h"
+#include "astc_emulation.h"
 #include "shader_rewrite.h"
 #include "../egl_impl.h"
 
@@ -550,4 +551,147 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     const GLchar* ptr = src.c_str();
     const GLint len = static_cast<GLint>(src.size());
     __glShaderSource(shader, 1, &ptr, &len);
+}
+
+/*
+ * The functions for compressed textures are wrapped because GPUs like the Adreno 3xx can't read
+ * ASTC textures, but some games have no others: these are converted to ETC2 (see astc_emulation.h).
+ */
+
+extern "C" {
+void __glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                              GLsizei height, GLint border, GLsizei imageSize, const void* data);
+void __glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                              GLsizei height, GLsizei depth, GLint border, GLsizei imageSize,
+                              const void* data);
+void __glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                 GLsizei width, GLsizei height, GLenum format, GLsizei imageSize,
+                                 const void* data);
+void __glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                 GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
+                                 GLenum format, GLsizei imageSize, const void* data);
+void __glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                      GLsizei height);
+void __glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                      GLsizei height, GLsizei depth);
+void __glTexStorage2DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                         GLsizei height);
+void __glTexStorage3DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                         GLsizei height, GLsizei depth);
+}
+
+/**
+ * @brief glCompressedTexImage2D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                            GLsizei height, GLint border, GLsizei imageSize, const void* data) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexImage2D(target, level, internalformat, width, height, border,
+                                             imageSize, data);
+    }
+    __glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
+}
+
+/**
+ * @brief glCompressedTexImage3D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                            GLsizei height, GLsizei depth, GLint border, GLsizei imageSize,
+                            const void* data) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexImage3D(target, level, internalformat, width, height, depth,
+                                             border, imageSize, data);
+    }
+    __glCompressedTexImage3D(target, level, internalformat, width, height, depth, border, imageSize,
+                             data);
+}
+
+/**
+ * @brief glCompressedTexSubImage2D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                               GLsizei width, GLsizei height, GLenum format, GLsizei imageSize,
+                               const void* data) {
+    if (android::gles::emulatesAstc(format)) {
+        return android::gles::astcTexSubImage2D(target, level, xoffset, yoffset, width, height,
+                                                format, imageSize, data);
+    }
+    __glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize,
+                                data);
+}
+
+/**
+ * @brief glCompressedTexSubImage3D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                               GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
+                               GLenum format, GLsizei imageSize, const void* data) {
+    if (android::gles::emulatesAstc(format)) {
+        return android::gles::astcTexSubImage3D(target, level, xoffset, yoffset, zoffset, width,
+                                                height, depth, format, imageSize, data);
+    }
+    __glCompressedTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth,
+                                format, imageSize, data);
+}
+
+/**
+ * @brief glTexStorage2D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                    GLsizei height) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexStorage2D(target, levels, internalformat, width, height);
+    }
+    __glTexStorage2D(target, levels, internalformat, width, height);
+}
+
+/**
+ * @brief glTexStorage3D(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                    GLsizei height, GLsizei depth) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexStorage3D(target, levels, internalformat, width, height,
+                                               depth);
+    }
+    __glTexStorage3D(target, levels, internalformat, width, height, depth);
+}
+
+/**
+ * @brief glTexStorage2DEXT(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexStorage2DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                       GLsizei height) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexStorage2D(target, levels, internalformat, width, height);
+    }
+    __glTexStorage2DEXT(target, levels, internalformat, width, height);
+}
+
+/**
+ * @brief glTexStorage3DEXT(), which also takes ASTC textures if the driver doesn't.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexStorage3DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                       GLsizei height, GLsizei depth) {
+    if (android::gles::emulatesAstc(internalformat)) {
+        return android::gles::astcTexStorage3D(target, levels, internalformat, width, height,
+                                               depth);
+    }
+    __glTexStorage3DEXT(target, levels, internalformat, width, height, depth);
 }

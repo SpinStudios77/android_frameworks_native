@@ -2552,6 +2552,22 @@ void glGetIntegervImpl(GLenum pname, GLint* data) {
 
     gl_hooks_t::gl_t const* const _c = &getGlThreadSpecific()->gl;
     if (_c) _c->glGetIntegerv(pname, data);
+
+    // The formats that the wrapper adds together with GL_KHR_texture_compression_astc_ldr
+    if ((pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS || pname == GL_COMPRESSED_TEXTURE_FORMATS) && _c &&
+        egl_offers_astc_to_current_context()) {
+        static constexpr GLint kSizes = 14;
+        if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
+            *data += 2 * kSizes;
+            return;
+        }
+        GLint count = 0;
+        _c->glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &count);
+        for (GLint i = 0; i < kSizes; i++) {
+            data[count + i] = GL_COMPRESSED_RGBA_ASTC_4x4_KHR + i;
+            data[count + kSizes + i] = GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR + i;
+        }
+    }
 }
 
 void glGetInteger64vImpl(GLenum pname, GLint64* data) {

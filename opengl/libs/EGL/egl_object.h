@@ -204,6 +204,7 @@ public:
     EGLSurface draw;
     egl_connection_t const* cnx;
     int version;
+    bool offers_astc = false; // the wrapper does, not the driver
     std::string gl_extensions;
     std::vector<std::string> tokenized_gl_extensions;
 };

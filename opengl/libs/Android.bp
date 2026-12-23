@@ -280,6 +280,9 @@ cc_library_shared {
         override_export_include_dirs: [],
     },
     srcs: [
+        "GLES2/astc_decoder.cpp",
+        "GLES2/astc_emulation.cpp",
+        "GLES2/etc2_encoder.cpp",
         "GLES2/gl2.cpp",
         "GLES2/shader_rewrite.cpp",
     ],
@@ -303,6 +306,9 @@ cc_library_shared {
         override_export_include_dirs: [],
     },
     srcs: [
+        "GLES2/astc_decoder.cpp",
+        "GLES2/astc_emulation.cpp",
+        "GLES2/etc2_encoder.cpp",
         "GLES2/gl2.cpp",
         "GLES2/shader_rewrite.cpp",
     ],
