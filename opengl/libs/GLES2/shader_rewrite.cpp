@@ -17,9 +17,11 @@
 #include "shader_rewrite.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -29,6 +31,10 @@ namespace android {
 namespace gles {
 
 namespace {
+
+// simplifyControlFlow(): a loop or switch that would get deeper by more levels than this stays as it
+// is; the driver's time grows quickly with the depth (8 levels: 10 ms more, 24 levels: 1.5 s).
+constexpr int kMaxAddedDepth = 12;
 
 // flattenIfElseChains(): chains shorter than this are left alone (they compile fine), and the
 // rewrite is repeated at most this many times for chains nested inside rewritten ones.
@@ -78,13 +84,13 @@ std::vector<Token> tokenize(const std::string& src) {
     return out;
 }
 
-enum class Kind { Simple, Block, If, Loop, Do, Break, Continue };
+enum class Kind { Simple, Block, If, Loop, Do, Switch, Label, Break, Continue };
 
 struct Node {
     Kind kind;
     size_t first; // first token
     size_t last;  // one past the last token
-    int a = -1;   // If: then-branch; Loop/Do: body
+    int a = -1;   // If: then-branch; Loop/Do/Switch: body
     int b = -1;   // If: else-branch
     std::vector<int> kids; // Block
     size_t whileTok = 0;   // Do: index of the `while` token
@@ -134,7 +140,7 @@ public:
             if (!parens()) return -1;
             int body = statement(depth + 1);
             if (body < 0) return -1;
-            int n = add(Kind::Loop, start);
+            int n = add(v == "switch" ? Kind::Switch : Kind::Loop, start);
             nodes[n].a = body;
             return n;
         }
@@ -159,8 +165,16 @@ public:
             if (!eat(";")) return -1;
             return add(v == "break" ? Kind::Break : Kind::Continue, start);
         }
-        // Anything else (declarations, expressions, return, continue, discard,
-        // case labels) runs to the next ';' outside parentheses/brackets.
+        if (v == "case" || v == "default") {
+            while (i < t.size() && t[i].text != ":") {
+                if (t[i].text == ";" || t[i].text == "{" || t[i].text == "}") return -1;
+                i++;
+            }
+            if (!eat(":")) return -1;
+            return add(Kind::Label, start);
+        }
+        // Anything else (declarations, expressions, return, discard) runs to the next ';' outside
+        // parentheses/brackets.
         int d = 0;
         while (i < t.size()) {
             const std::string_view x = t[i++].text;
@@ -210,125 +224,590 @@ private:
     std::vector<Node>& nodes;
 };
 
-// Does node contain a break or continue that targets the innermost enclosing do?
-bool hasBreak(const std::vector<Node>& nodes, int idx) {
+/**
+ * @brief  Whether a statement contains a break or continue that belongs to the innermost loop or
+ *         switch around it
+ * @param  nodes all statements
+ * @param  idx the statement
+ * @param  breaks,continues which of them count
+ * @return true if there is one
+ */
+bool hasJump(const std::vector<Node>& nodes, int idx, bool breaks, bool continues) {
     const Node& n = nodes[idx];
     switch (n.kind) {
         case Kind::Break:
+            return breaks;
         case Kind::Continue:
-            return true;
+            return continues;
         case Kind::If:
-            return hasBreak(nodes, n.a) || (n.b >= 0 && hasBreak(nodes, n.b));
+            return hasJump(nodes, n.a, breaks, continues) ||
+                    (n.b >= 0 && hasJump(nodes, n.b, breaks, continues));
         case Kind::Block:
-            for (int k : n.kids) {
-                if (hasBreak(nodes, k)) return true;
-            }
-            return false;
-        default: // breaks inside nested loops/switches target those
-            return false;
-    }
-}
-
-// True if every break inside node that targets the enclosing do is in tail
-// position and there is no continue targeting it; those breaks are appended to
-// `breaks`.
-bool tailBreaks(const std::vector<Node>& nodes, int idx, std::vector<int>& breaks) {
-    const Node& n = nodes[idx];
-    switch (n.kind) {
-        case Kind::Break:
-            breaks.push_back(idx);
-            return true;
-        case Kind::If:
-            return tailBreaks(nodes, n.a, breaks) && (n.b < 0 || tailBreaks(nodes, n.b, breaks));
-        case Kind::Block: {
-            // Trailing breaks are all dead or tail; the statement before them is
-            // the tail statement; everything earlier must not break.
-            int last = static_cast<int>(n.kids.size()) - 1;
-            while (last >= 0 && nodes[n.kids[last]].kind == Kind::Break) last--;
-            for (int j = 0; j < static_cast<int>(n.kids.size()); j++) {
-                const int k = n.kids[j];
-                if (j < last) {
-                    if (hasBreak(nodes, k)) return false;
-                } else if (j == last) {
-                    if (!tailBreaks(nodes, k, breaks)) return false;
-                } else {
-                    breaks.push_back(k);
-                }
-            }
-            return true;
-        }
+            return std::any_of(n.kids.begin(), n.kids.end(),
+                               [&](int k) { return hasJump(nodes, k, breaks, continues); });
+        case Kind::Switch: // its breaks target itself
+            return hasJump(nodes, n.a, false, continues);
         default:
-            return !hasBreak(nodes, idx);
+            return false;
     }
 }
 
-struct Hit {
-    int doNode;
-    std::vector<int> breaks;
+/** @brief Where text is inserted: in front of a token or behind it. */
+struct Place {
+    size_t token;
+    bool behind;
 };
 
-void collect(const std::vector<Node>& nodes, int idx, std::vector<Hit>& hits) {
-    const Node& n = nodes[idx];
-    switch (n.kind) {
-        case Kind::Do:
-            if (n.falseCond && nodes[n.a].kind == Kind::Block) {
-                Hit h{idx, {}};
-                if (tailBreaks(nodes, n.a, h.breaks)) hits.push_back(std::move(h));
+/** @brief A shader whose text is being changed: its statements and what is to be inserted. */
+class FlowEditor {
+public:
+    /** @brief Splits a shader into tokens. @param src the shader, has to stay until apply() */
+    explicit FlowEditor(std::string& src) : src(src), t(tokenize(src)) {}
+
+    /**
+     * @brief  Parses all functions of the shader
+     * @return false if there is something that the parser doesn't know; then nothing may be changed
+     */
+    bool parse() {
+        int depth = 0;
+        for (size_t i = 0; i < t.size();) {
+            const std::string_view v = t[i].text;
+            if (v == "{" && depth == 0 && i > 0 && t[i - 1].text == ")") { // body of a function
+                Parser p(t, nodes);
+                p.i = i;
+                bodies.push_back(p.statement(0));
+                if (bodies.back() < 0) return false;
+                i = p.i;
+                continue;
             }
-            collect(nodes, n.a, hits);
-            break;
-        case Kind::Loop:
-            collect(nodes, n.a, hits);
-            break;
-        case Kind::If:
-            collect(nodes, n.a, hits);
-            if (n.b >= 0) collect(nodes, n.b, hits);
-            break;
-        case Kind::Block:
-            for (int k : n.kids) collect(nodes, k, hits);
-            break;
-        default:
-            break;
+            if (v == "{") depth++;
+            if (v == "}") depth--;
+            i++;
+        }
+        return true;
     }
+
+    /**
+     * @brief  Whether there are preprocessor directives inside a statement: then it could look
+     *         different from what the parser sees, and only one half of an insertion might remain
+     * @param  idx the statement
+     * @return true if so
+     */
+    bool hasDirective(int idx) const {
+        return src.find('#', t[nodes[idx].first].begin) < t[nodes[idx].last - 1].end;
+    }
+
+    /**
+     * @brief  Whether every way through a statement leaves the place it is in
+     * @param  idx the statement
+     * @param  returns whether return and discard count, too, or only break and continue
+     * @return true if nothing after it in its block can run
+     */
+    bool leaves(int idx, bool returns = false) const {
+        const Node& n = nodes[idx];
+        switch (n.kind) {
+            case Kind::Break:
+            case Kind::Continue:
+                return true;
+            case Kind::If:
+                return n.b >= 0 && leaves(n.a, returns) && leaves(n.b, returns);
+            case Kind::Block:
+                return std::any_of(n.kids.begin(), n.kids.end(),
+                                   [&](int k) { return leaves(k, returns); });
+            case Kind::Simple:
+                return returns && (t[n.first].text == "return" || t[n.first].text == "discard");
+            default:
+                return false;
+        }
+    }
+
+    /** @brief Replaces tokens with spaces. @param first,last the first, one past the last */
+    void blank(size_t first, size_t last) {
+        for (size_t j = t[first].begin; j < t[last - 1].end; j++) {
+            if (src[j] != '\n') src[j] = ' ';
+        }
+    }
+
+    /**
+     * @brief Replaces a break or continue
+     * @param idx the statement
+     * @param text what comes in its place; may be empty
+     */
+    void replaceJump(int idx, const std::string& text) {
+        const Node& n = nodes[idx];
+        // A branch without braces needs one statement in its place.
+        const std::string_view before = t[n.first - 1].text;
+        const bool bare = before == ")" || before == "else";
+        blank(n.first, n.last);
+        if (bare) {
+            insert({n.first, false}, "{ " + text + "}");
+        } else if (!text.empty()) {
+            insert({n.first, false}, text);
+        }
+    }
+
+    /**
+     * @brief Inserts text. At the same place, what is inserted later goes around what is there: in
+     *        front of a token before it, behind a token after it. So inner statements come first.
+     * @param place where
+     * @param text what
+     */
+    void insert(Place place, const std::string& text) {
+        const Token& token = t[place.token];
+        if (place.behind) {
+            inserts[token.end].first += text;
+        } else {
+            inserts[token.begin].second.insert(0, text);
+        }
+    }
+
+    /** @brief Puts everything into the shader; the editor can't be used after this. */
+    void apply() {
+        std::string out;
+        size_t from = 0;
+        for (const auto& [offset, text] : inserts) {
+            out.append(src, from, offset - from);
+            out += text.first;
+            out += text.second;
+            from = offset;
+        }
+        out.append(src, from, std::string::npos);
+        src = std::move(out);
+    }
+
+    std::string& src;
+    const std::vector<Token> t;
+    std::vector<Node> nodes;
+    std::vector<int> bodies; // of all functions
+
+private:
+    // For an offset: what goes behind the token that ends there, and in front of the next one
+    std::map<size_t, std::pair<std::string, std::string>> inserts;
+};
+
+/**
+ * @brief  Takes statements out that can't run because of a break or continue in front of them
+ * @param  e the shader
+ * @param  idx where to look
+ * @return number of places
+ */
+size_t dropDeadCode(FlowEditor& e, int idx) {
+    Node& n = e.nodes[idx];
+    size_t count = 0;
+    for (size_t j = 0; j + 1 < n.kids.size(); j++) {
+        if (!e.leaves(n.kids[j])) continue;
+        size_t end = j + 1; // up to the end of the block or the next case of a switch
+        while (end < n.kids.size() && e.nodes[n.kids[end]].kind != Kind::Label) end++;
+        if (end == j + 1) continue;
+        e.blank(e.nodes[n.kids[j + 1]].first, e.nodes[n.kids[end - 1]].last);
+        n.kids.erase(n.kids.begin() + j + 1, n.kids.begin() + end);
+        count++;
+    }
+    for (int k : n.kids) count += dropDeadCode(e, k);
+    if (n.a >= 0) count += dropDeadCode(e, n.a);
+    if (n.b >= 0) count += dropDeadCode(e, n.b);
+    return count;
+}
+
+/** @brief How the breaks and continues in some statements can be replaced with conditions. */
+struct Plan {
+    bool continues = true;                               // whether they go, too, not only breaks
+    std::string left;                                    // variable that says one was met
+    bool leftUsed = false;
+    std::vector<std::pair<int, bool>> jumps;             // they, and whether they set the variable
+    std::vector<std::pair<Place, std::string>> inserts;  // conditions
+};
+
+int unwind(const FlowEditor& e, int idx, bool guarded, Plan& plan);
+
+/**
+ * @brief  Works out how the jumps in a list of statements can go: what follows an early exit,
+ *         `if (c) { ...; break; } rest`, becomes its else branch. What follows other statements
+ *         that contain a jump only runs if the variable plan.left, which the jumps set, is false.
+ * @param  e the shader
+ * @param  kids the list
+ * @param  end where it ends
+ * @param  guarded whether something after the list checks the variable
+ * @param  plan gets the jumps and the text to insert
+ * @return by how many levels the statements get deeper
+ */
+int unwindList(const FlowEditor& e, const std::vector<int>& kids, Place end, bool guarded,
+               Plan& plan) {
+    int deepest = 0, open = 0; // open: branches that were opened in front of the current statement
+    for (size_t j = 0; j < kids.size(); j++) {
+        const Node& k = e.nodes[kids[j]];
+        if (!hasJump(e.nodes, kids[j], true, plan.continues)) continue;
+        const bool rest = j + 1 < kids.size();
+        const bool exit = k.kind == Kind::If && e.leaves(k.a) &&
+                (k.b < 0 || !hasJump(e.nodes, k.b, true, plan.continues));
+        deepest = std::max(deepest, open + unwind(e, kids[j], guarded || (rest && !exit), plan));
+        if (!rest) break;
+        const Place next = {e.nodes[kids[j + 1]].first, false};
+        if (!exit) {
+            plan.inserts.emplace_back(next, "if (!" + plan.left + ") { ");
+            plan.leftUsed = true;
+        } else if (k.b >= 0) {
+            plan.inserts.emplace_back(Place{e.nodes[k.b].first, false}, "{ "); // before the rest
+        } else {
+            plan.inserts.emplace_back(next, "else { ");
+        }
+        plan.inserts.emplace_back(end, "} ");
+        deepest = std::max(deepest, ++open);
+    }
+    return deepest;
+}
+
+/**
+ * @brief  Works out how the jumps in one statement can go, see unwindList()
+ * @param  e the shader
+ * @param  idx the statement
+ * @param  guarded whether something after the statement checks the variable
+ * @param  plan gets the jumps and the text to insert
+ * @return by how many levels the statement gets deeper; more than kMaxAddedDepth if it can't be done
+ */
+int unwind(const FlowEditor& e, int idx, bool guarded, Plan& plan) {
+    const Node& n = e.nodes[idx];
+    switch (n.kind) {
+        case Kind::Break:
+            plan.jumps.emplace_back(idx, guarded);
+            return 0;
+        case Kind::Continue:
+            if (plan.continues) plan.jumps.emplace_back(idx, guarded);
+            return 0;
+        case Kind::If: {
+            const int a = unwind(e, n.a, guarded, plan);
+            return n.b < 0 ? a : std::max(a, unwind(e, n.b, guarded, plan));
+        }
+        case Kind::Block:
+            return unwindList(e, n.kids, {n.last - 1, false}, guarded, plan);
+        case Kind::Switch: // only one that replaceSwitches() can't take is still there
+            return hasJump(e.nodes, idx, true, plan.continues) ? kMaxAddedDepth + 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+/**
+ * @brief  Whether a loop only has jumps that the driver can take: `if (c) { ...; break; }` directly
+ *         in its body, and one at the end
+ * @param  nodes all statements
+ * @param  kids the statements of the loop's body
+ * @return true if it can stay as it is
+ */
+bool hasSimpleJumps(const std::vector<Node>& nodes, const std::vector<int>& kids) {
+    for (size_t j = 0; j < kids.size(); j++) {
+        if (!hasJump(nodes, kids[j], true, true)) continue;
+        const Node* n = &nodes[kids[j]];
+        if (n->kind == Kind::If && n->b < 0) {
+            n = &nodes[n->a];
+            if (n->kind == Kind::Block) {
+                const int last = n->kids.back();
+                if (std::any_of(n->kids.begin(), n->kids.end(),
+                                [&](int k) { return k != last && hasJump(nodes, k, true, true); })) {
+                    return false;
+                }
+                n = &nodes[last];
+            }
+        }
+        // Without an if, dropDeadCode() has made sure that it is the last statement.
+        if (n->kind != Kind::Break && n->kind != Kind::Continue) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief  Writes the loops in a statement without breaks and continues in deeper levels. One that
+ *         runs only once, `do { ... } while (false);`, goes. Others get a variable that tells at the
+ *         end of the body whether to leave.
+ * @param  e the shader
+ * @param  idx the statement
+ * @param  names number of names used so far
+ * @return number of loops changed
+ */
+size_t simplifyLoops(FlowEditor& e, int idx, size_t& names) {
+    const Node& n = e.nodes[idx];
+    size_t count = 0;
+    for (int k : n.kids) count += simplifyLoops(e, k, names);
+    if (n.a >= 0) count += simplifyLoops(e, n.a, names);
+    if (n.b >= 0) count += simplifyLoops(e, n.b, names);
+    if (n.kind != Kind::Loop && n.kind != Kind::Do) return count;
+
+    const Node& body = e.nodes[n.a];
+    const bool once = n.kind == Kind::Do && n.falseCond, block = body.kind == Kind::Block;
+    const std::vector<int> kids = block ? body.kids : std::vector<int>{n.a};
+    if (once ? !block : hasSimpleJumps(e.nodes, kids)) return count;
+    const Place end = {body.last - 1, !block};
+    const std::string name = std::to_string(names);
+    Plan plan;
+    plan.left = "lineage_left" + name;
+    if (unwindList(e, kids, end, false, plan) > kMaxAddedDepth ||
+        ((!once || !plan.inserts.empty()) && e.hasDirective(idx))) {
+        return count;
+    }
+    names++;
+    const std::string leave = "lineage_break" + name;
+    const bool leaves = !once && std::any_of(plan.jumps.begin(), plan.jumps.end(), [&](auto& j) {
+        return e.nodes[j.first].kind == Kind::Break;
+    });
+    for (const auto& [jump, set] : plan.jumps) {
+        const bool isBreak = leaves && e.nodes[jump].kind == Kind::Break;
+        e.replaceJump(jump, (isBreak ? leave + " = true; " : "") +
+                                    (set ? plan.left + " = true; " : ""));
+    }
+    const std::string check = leaves ? "if (" + leave + ") break; " : "";
+    if (block) e.insert(end, check); // the closing braces that come now go in front of it
+    for (const auto& [place, text] : plan.inserts) e.insert(place, text);
+    const std::string variables = (plan.leftUsed ? "bool " + plan.left + " = false; " : "") +
+            (leaves ? "bool " + leave + " = false; " : "");
+    if (block) {
+        if (!variables.empty()) e.insert({body.first, true}, " " + variables);
+    } else {
+        e.insert({body.first, false}, "{ " + variables);
+        e.insert(end, " " + check + "}");
+    }
+    if (once) {
+        e.blank(n.first, n.first + 1);  // do
+        e.blank(n.whileTok, n.last);    // while (false);
+    }
+    return count + 1;
+}
+
+/** @brief The statements of a switch behind one or more labels in a row. */
+struct Case {
+    std::vector<int> labels;
+    std::vector<long long> values;  // of the labels
+    bool other = false;             // whether one of them is default
+    std::vector<int> kids;
+};
+
+/**
+ * @brief  Reads a label
+ * @param  t the shader's tokens
+ * @param  n the label, not default
+ * @param  value gets its number
+ * @param  isUnsigned set if it is an unsigned one
+ * @return false if it isn't a plain number
+ */
+bool labelValue(const std::vector<Token>& t, const Node& n, long long& value, bool& isUnsigned) {
+    const bool minus = t[n.first + 1].text == "-";
+    const size_t number = n.first + 1 + (minus ? 1 : 0);
+    const std::string v(t[number].text);
+    if (number + 2 != n.last || !isdigit(static_cast<unsigned char>(v[0]))) return false;
+    char* end = nullptr;
+    value = strtoll(v.c_str(), &end, 0);
+    if (minus) value = -value;
+    if (*end == 'u' || *end == 'U') {
+        isUnsigned = true;
+        end++;
+    }
+    return *end == '\0';
+}
+
+/**
+ * @brief  Collects the names of the variables that a statement declares
+ * @param  t the shader's tokens
+ * @param  n the statement
+ * @param  names gets them
+ */
+void declaredNames(const std::vector<Token>& t, const Node& n, std::set<std::string_view>& names) {
+    auto isName = [&](size_t i) {
+        const unsigned char c = static_cast<unsigned char>(t[i].text[0]);
+        return isalpha(c) || c == '_';
+    };
+    // `float x`, `highp vec4 x`, `Material x`, but not `x = y`, `f(x)` or `return x`
+    if (n.kind != Kind::Simple || n.last - n.first < 3 || !isName(n.first) ||
+        !isName(n.first + 1) || t[n.first].text == "return") {
+        return;
+    }
+    int depth = 0;
+    for (size_t i = n.first; i + 1 < n.last; i++) {
+        const std::string_view v = t[i].text, next = t[i + 1].text;
+        if (v == "(" || v == "[") depth++;
+        if (v == ")" || v == "]") depth--;
+        if (depth == 0 && isName(i) && (next == "=" || next == ";" || next == "," || next == "[")) {
+            names.insert(v);
+        }
+    }
+}
+
+/**
+ * @brief  Splits a switch into its cases
+ * @param  e the shader
+ * @param  body the block of the switch
+ * @param  isUnsigned gets whether the labels are unsigned
+ * @return the cases; empty if that isn't possible: a label isn't a plain number, or a variable that
+ *         is declared in one case is used in another
+ */
+std::vector<Case> splitSwitch(const FlowEditor& e, const Node& body, bool& isUnsigned) {
+    std::vector<Case> cases;
+    std::set<std::string_view> earlier, current; // variables declared directly in the cases
+    isUnsigned = false;
+    for (int k : body.kids) {
+        const Node& n = e.nodes[k];
+        if (n.kind == Kind::Label) {
+            if (cases.empty() || !cases.back().kids.empty()) {
+                cases.emplace_back();
+                earlier.merge(current);
+            }
+            Case& c = cases.back();
+            c.labels.push_back(k);
+            if (e.t[n.first].text == "default") {
+                c.other = true;
+            } else {
+                long long value;
+                if (!labelValue(e.t, n, value, isUnsigned)) return {};
+                c.values.push_back(value);
+            }
+            continue;
+        }
+        if (cases.empty()) return {};
+        for (size_t i = n.first; i < n.last; i++) {
+            if (earlier.count(e.t[i].text.substr(0, e.t[i].text.find('.')))) return {};
+        }
+        declaredNames(e.t, n, current);
+        cases.back().kids.push_back(k);
+    }
+    return cases;
+}
+
+/**
+ * @brief  Writes a condition that is true for some values
+ * @param  name the variable to check
+ * @param  values the values
+ * @param  suffix of the numbers, "u" for unsigned ones
+ * @return e.g. `name == 1 || (name >= 4 && name <= 9)`: long lists of comparisons cost the linker
+ *         seconds
+ */
+std::string isOneOf(const std::string& name, std::vector<long long> values, const char* suffix) {
+    std::sort(values.begin(), values.end());
+    std::string out;
+    for (size_t i = 0; i < values.size();) {
+        size_t j = i;
+        while (j + 1 < values.size() && values[j + 1] == values[j] + 1) j++;
+        if (j < i + 2) j = i;
+        if (!out.empty()) out += " || ";
+        const std::string first = std::to_string(values[i]) + suffix;
+        if (i == j) {
+            out += name + " == " + first;
+        } else {
+            out += "(" + name + " >= " + first + " && " + name + " <= " +
+                    std::to_string(values[j]) + suffix + ")";
+        }
+        i = j + 1;
+    }
+    return out;
+}
+
+/**
+ * @brief  Writes the switches in a statement as separate ifs:
+ *         `switch (x) { case 0: case 1: A; break; default: B; }` becomes
+ *         `{ int v = (x); { if (v == 0 || v == 1) { A; } if (!(v == 0 || v == 1)) { B; } } }`.
+ *         If a case runs into the next one, two variables tell whether one has started or left.
+ * @param  e the shader
+ * @param  idx the statement
+ * @param  names number of names used so far
+ * @return number of switches changed
+ */
+size_t replaceSwitches(FlowEditor& e, int idx, size_t& names) {
+    const Node& n = e.nodes[idx];
+    size_t count = 0;
+    for (int k : n.kids) count += replaceSwitches(e, k, names);
+    if (n.a >= 0) count += replaceSwitches(e, n.a, names);
+    if (n.b >= 0) count += replaceSwitches(e, n.b, names);
+    if (n.kind != Kind::Switch || e.nodes[n.a].kind != Kind::Block || e.hasDirective(idx)) {
+        return count;
+    }
+    const Node& body = e.nodes[n.a];
+    bool isUnsigned = false;
+    const std::vector<Case> cases = splitSwitch(e, body, isUnsigned);
+    if (cases.empty() || cases.back().kids.empty()) return count;
+
+    std::vector<long long> others; // values of the cases without default
+    bool runsOn = false;           // whether a case runs into the next one
+    for (size_t i = 0; i < cases.size(); i++) {
+        const Case& c = cases[i];
+        if (!c.other) others.insert(others.end(), c.values.begin(), c.values.end());
+        runsOn = runsOn || (i + 1 < cases.size() && !e.leaves(c.kids.back(), true));
+    }
+    const std::string name = std::to_string(names), value = "lineage_case" + name;
+    const std::string started = "lineage_started" + name;
+    const char* suffix = isUnsigned ? "u" : "";
+    Plan plan;
+    plan.continues = false;
+    plan.left = "lineage_left" + name;
+    plan.leftUsed = runsOn;
+    for (const Case& c : cases) {
+        const Place end = {e.nodes[c.kids.back()].last - 1, true};
+        if (unwindList(e, c.kids, end, runsOn, plan) > kMaxAddedDepth) return count;
+    }
+    names++;
+    for (const auto& [jump, set] : plan.jumps) {
+        e.replaceJump(jump, set ? plan.left + " = true; " : "");
+    }
+    for (const auto& [place, text] : plan.inserts) e.insert(place, text);
+    for (const Case& c : cases) {
+        std::string condition = isOneOf(value, c.other ? others : c.values, suffix);
+        if (c.other) condition = condition.empty() ? "true" : "!(" + condition + ")";
+        std::string head = "if (" + condition + ") { ";
+        if (runsOn) {
+            head = "if (!" + plan.left + " && (" + started + " || " + condition + ")) { " +
+                    started + " = true; ";
+        }
+        for (int l : c.labels) e.blank(e.nodes[l].first, e.nodes[l].last);
+        e.insert({e.nodes[c.kids.front()].first, false}, head);
+        e.insert({e.nodes[c.kids.back()].last - 1, true}, " }");
+    }
+    e.blank(n.first, n.first + 1); // switch
+    e.insert({n.first, false},
+             std::string("{ highp ") + (isUnsigned ? "uint " : "int ") + value + " = ");
+    e.insert({body.first - 1, true},
+             std::string("; ") + (runsOn ? "bool " + started + " = false; " : "") +
+                     (plan.leftUsed ? "bool " + plan.left + " = false; " : ""));
+    e.insert({n.last - 1, true}, " }");
+    return count + 1;
+}
+
+/**
+ * @brief  Whether a preprocessor directive contains a break or continue: a macro with one could be
+ *         used inside a loop, where the parser takes it for some other statement
+ * @param  src the shader
+ * @return true if there is one
+ */
+bool directivesJump(const std::string& src) {
+    for (size_t i = src.find('#'); i != std::string::npos; i = src.find('#', i)) {
+        size_t end = i;
+        while (end < src.size() && src[end] != '\n') {
+            if (src[end] == '\\' && end + 1 < src.size() && src[end + 1] == '\n') end++;
+            end++;
+        }
+        const std::string_view line = std::string_view(src).substr(i, end - i);
+        if (line.find("break") != std::string_view::npos ||
+            line.find("continue") != std::string_view::npos) {
+            return true;
+        }
+        i = end;
+    }
+    return false;
 }
 
 } // namespace
 
-size_t flattenTrivialDoWhile(std::string& src) {
-    const std::vector<Token> t = tokenize(src);
-    std::vector<Node> nodes;
-    std::vector<Hit> hits;
-
-    // Parse every function body: a top-level '{' that follows ')'.
-    int depth = 0;
-    for (size_t i = 0; i < t.size();) {
-        const std::string_view v = t[i].text;
-        if (v == "{" && depth == 0 && i > 0 && t[i - 1].text == ")") {
-            Parser p(t, nodes);
-            p.i = i;
-            int body = p.statement(0);
-            if (body < 0) return 0; // unexpected syntax: leave the source alone
-            collect(nodes, body, hits);
-            i = p.i;
-            continue;
+size_t simplifyControlFlow(std::string& src) {
+    if (directivesJump(src)) return 0;
+    size_t total = 0, names = 0;
+    // The ifs that switches become can contain a continue: loops come second.
+    for (const bool switches : {true, false}) {
+        if (switches && src.find("switch") == std::string::npos) continue;
+        FlowEditor e(src);
+        if (!e.parse()) return total;
+        for (int body : e.bodies) {
+            // Without what can't run, a statement that always leaves is the last one of its block.
+            if (!e.hasDirective(body)) total += dropDeadCode(e, body);
+            total += switches ? replaceSwitches(e, body, names) : simplifyLoops(e, body, names);
         }
-        if (v == "{") depth++;
-        if (v == "}") depth--;
-        i++;
+        e.apply();
     }
-
-    auto blank = [&](size_t firstTok, size_t lastTok) {
-        for (size_t j = t[firstTok].begin; j < t[lastTok - 1].end; j++) {
-            if (src[j] != '\n') src[j] = ' ';
-        }
-    };
-    for (const Hit& h : hits) {
-        const Node& d = nodes[h.doNode];
-        blank(d.first, d.first + 1);  // do
-        blank(d.whileTok, d.last);    // while (false);
-        for (int b : h.breaks) blank(nodes[b].first, nodes[b].last);
-    }
-    return hits.size();
+    return total;
 }
 
 namespace {
@@ -654,6 +1133,7 @@ void planChains(const std::string& src, const std::vector<Token>& t,
         }
         case Kind::Loop:
         case Kind::Do:
+        case Kind::Switch:
             planChains(src, t, nodes, readOnly, n.a, edits);
             break;
         case Kind::Block:
@@ -823,6 +1303,7 @@ void planSetSat(const std::string& src, const std::vector<Token>& t,
         }
         case Kind::Loop:
         case Kind::Do:
+        case Kind::Switch:
             planSetSat(src, t, nodes, n.a, edits);
             break;
         case Kind::Block:
@@ -1009,6 +1490,140 @@ size_t replaceFloatBitsToUint(std::string& src) {
     }
     for (auto p = calls.rbegin(); p != calls.rend(); ++p) src.insert(*p, kPrefix);
     if (!calls.empty()) src.insert(place, kFunctions);
+    return calls.size();
+}
+
+namespace {
+
+/** @brief What the arguments and the result of a function look like. */
+enum class Shape {
+    kOne,       // genType f(genType)
+    kTwo,       // genType f(genType, genType)
+    kRefract,   // genType f(genType, genType, float)
+    kBool,      // genBType f(genType)
+    kFetch,     // gvec4 f(gsampler, ivec, int)
+};
+
+/** @brief The functions that the Adreno 3xx compiler can't give a uniform block member. */
+constexpr std::pair<std::string_view, Shape> kOperandFunctions[] = {
+        {"acos", Shape::kOne},      {"asin", Shape::kOne},     {"cos", Shape::kOne},
+        {"cosh", Shape::kOne},      {"exp", Shape::kOne},      {"exp2", Shape::kOne},
+        {"inversesqrt", Shape::kOne}, {"isinf", Shape::kBool}, {"isnan", Shape::kBool},
+        {"log", Shape::kOne},       {"log2", Shape::kOne},     {"pow", Shape::kTwo},
+        {"refract", Shape::kRefract}, {"sin", Shape::kOne},    {"sinh", Shape::kOne},
+        {"sqrt", Shape::kOne},      {"tan", Shape::kOne},      {"tanh", Shape::kOne},
+        {"texelFetch", Shape::kFetch},
+};
+
+/**
+ * @brief  The text of the functions that stand in for one of kOperandFunctions
+ * @param  name the function
+ * @param  shape its arguments and result
+ * @return GLSL, one function for each type it exists for
+ */
+std::string operandFunctions(std::string_view name, Shape shape) {
+    const std::string n(name);
+    std::string out;
+    if (shape == Shape::kFetch) {
+        for (const char* g : {"", "i", "u"}) {
+            for (const auto& [sampler, coord] : {std::pair{"sampler2D", "ivec2"},
+                                                 std::pair{"sampler3D", "ivec3"},
+                                                 std::pair{"sampler2DArray", "ivec3"}}) {
+                out += std::string("highp ") + g + "vec4 lineage_" + n + "(highp " + g + sampler +
+                        " s, highp " + coord + " a, highp int b) { return " + n + "(s, a, b); } ";
+            }
+        }
+        return out + "\n";
+    }
+    static constexpr const char* kTypes[] = {"float", "vec2", "vec3", "vec4"};
+    static constexpr const char* kBools[] = {"bool", "bvec2", "bvec3", "bvec4"};
+    for (int i = 0; i < 4; i++) {
+        const std::string p = std::string("highp ") + kTypes[i];
+        out += (shape == Shape::kBool ? std::string(kBools[i]) : p) + " lineage_" + n + "(" + p + " a";
+        if (shape == Shape::kTwo || shape == Shape::kRefract) out += ", " + p + " b";
+        if (shape == Shape::kRefract) out += ", highp float c";
+        out += ") { return " + n + "(a";
+        if (shape == Shape::kTwo || shape == Shape::kRefract) out += ", b";
+        if (shape == Shape::kRefract) out += ", c";
+        out += "); } ";
+    }
+    return out + "\n";
+}
+
+/**
+ * @brief  Names under which the members of a shader's uniform blocks can be used: the instance name
+ *         of a block, or the names of its members if it has none
+ * @param  t tokens of the shader
+ * @return the names, empty if there are no uniform blocks
+ */
+std::set<std::string_view> uniformBlockNames(const std::vector<Token>& t) {
+    std::set<std::string_view> names;
+    for (size_t i = 0; i + 2 < t.size(); i++) {
+        if (t[i].text != "uniform" || t[i + 2].text != "{") continue;
+        std::vector<std::string_view> members;
+        size_t k = i + 3;
+        for (; k < t.size() && t[k].text != "}"; k++) {
+            // A name is what stands before the ';', ',' or '[' of a declaration.
+            if (k + 1 < t.size() &&
+                (t[k + 1].text == ";" || t[k + 1].text == "," || t[k + 1].text == "[") &&
+                (isalpha(static_cast<unsigned char>(t[k].text[0])) || t[k].text[0] == '_')) {
+                members.push_back(t[k].text);
+            }
+        }
+        if (k + 1 >= t.size()) break;
+        if (t[k + 1].text == ";") {
+            names.insert(members.begin(), members.end());
+        } else {
+            names.insert(t[k + 1].text);
+        }
+        i = k;
+    }
+    return names;
+}
+
+} // namespace
+
+size_t copyUniformBlockOperands(std::string& src) {
+    if (src.find("#version 3") == std::string::npos) return 0; // no uniform blocks before ES 3.00
+    const std::vector<Token> t = tokenize(src);
+    if (t.empty()) return 0;
+    const std::set<std::string_view> names = uniformBlockNames(t);
+    if (names.empty()) return 0;
+    const size_t place = globalScopeStart(src, t[0].begin);
+    if (place == std::string::npos) return 0;
+
+    std::vector<size_t> calls; // offsets, in ascending order
+    std::set<std::string_view> used;
+    for (size_t i = 0; i + 1 < t.size(); i++) {
+        if (t[i + 1].text != "(") continue;
+        const auto f = std::find_if(std::begin(kOperandFunctions), std::end(kOperandFunctions),
+                                    [&](const auto& e) { return e.first == t[i].text; });
+        if (f == std::end(kOperandFunctions)) continue;
+        // Other calls stay as they are, also because those with constant arguments may be
+        // needed as constants.
+        int depth = 0;
+        bool member = false;
+        for (size_t k = i + 1; k < t.size(); k++) {
+            const std::string_view v = t[k].text;
+            if (v == "(") depth++;
+            if (v == ")" && --depth == 0) break;
+            member = member || names.count(v.substr(0, v.find('.'))) > 0;
+        }
+        if (depth != 0) return 0;
+        if (member) {
+            calls.push_back(t[i].begin);
+            used.insert(f->first);
+        }
+    }
+    if (calls.empty()) return 0;
+
+    std::string functions;
+    for (const auto& [name, shape] : kOperandFunctions) {
+        if (used.count(name)) functions += operandFunctions(name, shape);
+    }
+    // Back to front: the remaining offsets stay valid (and the tokens' text isn't used any more).
+    for (auto p = calls.rbegin(); p != calls.rend(); ++p) src.insert(*p, "lineage_");
+    src.insert(place, functions);
     return calls.size();
 }
 

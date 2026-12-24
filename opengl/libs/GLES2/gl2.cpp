@@ -17,6 +17,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <sys/ioctl.h>
 
 #include <atomic>
@@ -384,9 +385,9 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  * - Adreno 3xx: glLinkProgram() crashes (SIGSEGV in libsc-a3xx.so) on loops
  *   whose breaks sit in nested if/else branches, e.g. the
  *   `do { if (a) { if (b) { ...; break; } else { ...; break; } } ... } while(false);`
- *   blocks SPIRV-Cross emits for structured selections (Flutter/Impeller
- *   shaders). When every break of such a block is in tail position the wrapper
- *   is redundant and is removed (see shader_rewrite.cpp).
+ *   blocks SPIRV-Cross emits for functions with several return statements
+ *   (Flutter/Impeller shaders), and a switch often runs the wrong case if two
+ *   labels share one. Both are written with ifs (see shader_rewrite.cpp).
  *
  * - Adreno 3xx: in fragment shaders, mediump uniform block members whose
  *   std140 offset is not a multiple of 16 read as 0 (e.g. a float right after
@@ -413,6 +414,12 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  *   background colour was left. The calls are replaced with functions that go
  *   through floatBitsToInt(), which works (see shader_rewrite.cpp).
  *
+ * - Adreno 3xx: pow(), sin(), sqrt() and 16 similar functions can't read a member of
+ *   a uniform block directly. glLinkProgram() fails with "Internal error", crashes or
+ *   never returns; the text shader of Flutter/Impeller made its apps hang at the
+ *   first text. Such calls go through functions that get the member as a parameter
+ *   (see shader_rewrite.cpp).
+ *
  * Each rewrite only happens when the current driver needs it.
  */
 
@@ -435,11 +442,12 @@ static bool hasGlExtension(const char* extensions, const char* name) {
 enum : int {
     kQuirkUnknown = -1,
     kQuirkExternalEssl3 = 1 << 0,
-    kQuirkFlattenDoWhile = 1 << 1,
+    kQuirkControlFlow = 1 << 1,
     kQuirkHighpUniformBlocks = 1 << 2,
     kQuirkFlattenIfChains = 1 << 3,
     kQuirkPoolVertexLiterals = 1 << 4,
     kQuirkFloatBitsToUint = 1 << 5,
+    kQuirkCopyBlockOperands = 1 << 6,
 };
 
 static int shaderSourceQuirks() {
@@ -458,11 +466,19 @@ static int shaderSourceQuirks() {
                   "rewriting it to GL_OES_EGL_image_external");
         }
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
-            q |= kQuirkFlattenDoWhile | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
-                    kQuirkPoolVertexLiterals | kQuirkFloatBitsToUint;
-            ALOGI("glShaderSource: %s, flattening do-while(false) blocks and long "
-                  "if/else chains, promoting uniform block members to highp, pooling "
-                  "vertex shader literals, replacing floatBitsToUint()", renderer);
+            q |= kQuirkControlFlow | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
+                    kQuirkPoolVertexLiterals | kQuirkFloatBitsToUint |
+                    kQuirkCopyBlockOperands;
+            ALOGI("glShaderSource: %s, simplifying loops and switches, flattening long "
+                  "if/else chains, promoting uniform block members to highp and copying "
+                  "them for pow() etc., pooling vertex shader literals, replacing "
+                  "floatBitsToUint()", renderer);
+        }
+        // To find out whether one of them makes trouble: the sum of those that are not wanted.
+        char off[PROP_VALUE_MAX] = "";
+        if (__system_property_get("debug.gles.quirks_off", off) > 0) {
+            q &= ~static_cast<int>(strtol(off, nullptr, 0));
+            ALOGI("glShaderSource: debug.gles.quirks_off=%s, left: %#x", off, q);
         }
         state.store(q, std::memory_order_relaxed);
     }
@@ -486,28 +502,32 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
                                                    : strlen(string[i]));
     };
 
-    bool hasEssl3 = false, hasFalse = false, hasUniform = false, hasElse = false;
+    bool hasEssl3 = false, hasFlow = false, hasUniform = false, hasElse = false;
     bool hasPosition = false, hasBitsToUint = false;
     for (GLsizei i = 0; i < count; i++) {
         const std::string_view p = piece(i);
         hasEssl3 = hasEssl3 || p.find(kEssl3) != std::string_view::npos;
-        hasFalse = hasFalse || p.find("false") != std::string_view::npos;
+        hasFlow = hasFlow || p.find("while") != std::string_view::npos ||
+                p.find("switch") != std::string_view::npos ||
+                p.find("break") != std::string_view::npos ||
+                p.find("continue") != std::string_view::npos;
         hasUniform = hasUniform || p.find("uniform") != std::string_view::npos;
         hasElse = hasElse || p.find("else") != std::string_view::npos;
         hasPosition = hasPosition || p.find("gl_Position") != std::string_view::npos;
         hasBitsToUint = hasBitsToUint || p.find("floatBitsToUint") != std::string_view::npos;
     }
-    if (!hasEssl3 && !hasFalse && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint) {
+    if (!hasEssl3 && !hasFlow && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint) {
         return __glShaderSource(shader, count, string, length);
     }
     const int quirks = shaderSourceQuirks();
     const bool essl3 = hasEssl3 && (quirks & kQuirkExternalEssl3);
-    const bool flatten = hasFalse && (quirks & kQuirkFlattenDoWhile);
+    const bool flow = hasFlow && (quirks & kQuirkControlFlow);
     const bool highp = hasUniform && (quirks & kQuirkHighpUniformBlocks);
     const bool chains = hasElse && (quirks & kQuirkFlattenIfChains);
     const bool pool = hasPosition && (quirks & kQuirkPoolVertexLiterals);
     const bool bits = hasBitsToUint && (quirks & kQuirkFloatBitsToUint);
-    if (!essl3 && !flatten && !highp && !chains && !pool && !bits) {
+    const bool copy = hasUniform && (quirks & kQuirkCopyBlockOperands);
+    if (!essl3 && !flow && !highp && !chains && !pool && !bits && !copy) {
         return __glShaderSource(shader, count, string, length);
     }
 
@@ -523,11 +543,11 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
             src.replace(pos + kBaseLen, kEssl3Len - kBaseLen, kEssl3Len - kBaseLen, ' ');
         }
     }
-    if (flatten) {
-        android::gles::flattenTrivialDoWhile(src);
+    if (flow) {
+        android::gles::simplifyControlFlow(src);
     }
     if (chains) {
-        // Inserts text: after the offset-preserving rewrites above.
+        // Inserts text, like the others from here on: after the offset-preserving rewrite above.
         if (const size_t n = android::gles::flattenIfElseChains(src)) {
             ALOGI("glShaderSource: flattened %zu long if/else chain(s) in shader %u", n, shader);
         }
@@ -542,11 +562,13 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         }
     }
     if (highp) {
-        // It inserts text, the rewrites above rely on unchanged offsets.
         android::gles::promoteUniformBlockPrecision(src);
     }
     if (bits) {
         android::gles::replaceFloatBitsToUint(src);
+    }
+    if (copy) {
+        android::gles::copyUniformBlockOperands(src);
     }
     const GLchar* ptr = src.c_str();
     const GLint len = static_cast<GLint>(src.size());

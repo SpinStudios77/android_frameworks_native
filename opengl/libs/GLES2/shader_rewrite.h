@@ -22,16 +22,23 @@ namespace android {
 namespace gles {
 
 /*
- * Removes `do { ... } while (false);` wrappers (as emitted by SPIRV-Cross for
- * structured selections) when every break that targets the wrapper is in tail
- * position, i.e. nothing but further such breaks can run after it. Then the
- * wrapper and those breaks are redundant and are replaced with spaces, so all
- * offsets in the source stay unchanged.
+ * Writes loops and switches in a way that the Adreno 3xx driver can take. Its linker crashes on
+ * many of those that SPIRV-Cross makes of functions with several return statements, e.g. on
+ * Flutter's line shader, and needs seconds for others. If two labels of a switch share a case, it
+ * often runs the wrong one.
+ * - `do { ... } while (false);` goes, together with the breaks that target it. Behind an early
+ *   exit, `if (c) { ...; break; } rest`, the rest becomes the else branch. Breaks in deeper levels
+ *   set a variable, and what follows them only runs if it isn't set.
+ * - The same is done with the body of a loop that has a break or continue in deeper levels: a
+ *   variable then tells at its end whether to leave. Loops with nothing but early exits stay.
+ * - A switch becomes a row of ifs.
+ * - Statements that can't run because of a break or continue in front of them go.
+ * What would get more than 12 levels deeper stays: the linker needs long for that, too.
  *
- * Returns the number of wrappers removed. Sources that do not parse are left
- * untouched.
+ * Returns the number of changes. Sources that do not parse are left untouched; text is inserted,
+ * so run this after offset-preserving rewrites.
  */
-size_t flattenTrivialDoWhile(std::string& src);
+size_t simplifyControlFlow(std::string& src);
 
 /*
  * Makes every float/int-family member of every uniform block highp: lowp and
@@ -104,6 +111,21 @@ size_t poolVertexLiterals(std::string& src);
  * offset-preserving rewrites.
  */
 size_t replaceFloatBitsToUint(std::string& src);
+
+/*
+ * In a GLSL ES 3.00+ shader, sends the calls of pow(), sin(), sqrt() and similar functions that
+ * have a member of a uniform block among their arguments through functions of the same meaning,
+ * e.g. lineage_pow(), that are added in front of the shader's first statement. The Adreno 3xx
+ * compiler can't take such a member as the direct operand of these instructions: it leaves a
+ * stray word in its intermediate code, and glLinkProgram() fails with "Internal error", crashes
+ * or never returns. A parameter of a function is copied first. Flutter draws text with
+ * pow(alpha, frag_info.text_contrast), so its apps never got past their first screen.
+ *
+ * Returns the number of calls replaced. Shaders without a safe place for the functions, and
+ * sources that do not parse, are left untouched; text is inserted, so run this after
+ * offset-preserving rewrites.
+ */
+size_t copyUniformBlockOperands(std::string& src);
 
 } // namespace gles
 } // namespace android
