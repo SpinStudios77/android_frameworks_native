@@ -629,7 +629,10 @@ Status ServiceManager::listServices(int32_t dumpPriority, std::vector<std::strin
     for (auto const& [name, service] : mNameToService) {
         (void) service;
 
-        if (hideRomServices && name.find("lineage") != std::string::npos) continue;
+        if (hideRomServices &&
+            (name.find("lineage") != std::string::npos || name == "profile")) {
+            continue;
+        }
 
         if (service.dumpPriority & dumpPriority) {
             outList->push_back(name);
