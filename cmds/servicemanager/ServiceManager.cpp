@@ -621,9 +621,15 @@ Status ServiceManager::listServices(int32_t dumpPriority, std::vector<std::strin
 
     CHECK(outList->empty());
 
+    // Apps can't use the services of the ROM, and some refuse to work when they see the names.
+    const bool hideRomServices =
+            multiuser_get_app_id(mAccess->getCallingContext().uid) >= AID_APP_START;
+
     outList->reserve(toReserve);
     for (auto const& [name, service] : mNameToService) {
         (void) service;
+
+        if (hideRomServices && name.find("lineage") != std::string::npos) continue;
 
         if (service.dumpPriority & dumpPriority) {
             outList->push_back(name);
