@@ -77,11 +77,12 @@ bool VSyncReactor::addPresentFence(std::shared_ptr<FenceTime> fence) {
     }
 
     nsecs_t const signalTime = fence->getCachedSignalTime();
+    std::lock_guard lock(mMutex);
+    mHwVsyncsSincePresent = 0;
     if (signalTime == Fence::SIGNAL_TIME_INVALID) {
         return true;
     }
 
-    std::lock_guard lock(mMutex);
     if (mExternalIgnoreFences || mInternalIgnoreFences) {
         SFTRACE_FORMAT_INSTANT("mExternalIgnoreFences=%d mInternalIgnoreFences=%d",
                                mExternalIgnoreFences, mInternalIgnoreFences);
@@ -230,9 +231,9 @@ bool VSyncReactor::addHwVsyncTimestamp(nsecs_t timestamp, std::optional<nsecs_t>
         mMoreSamplesNeeded = mTracker.needsMoreSamples();
     }
 
-    if (mExternalIgnoreFences) {
-      // keep HWVSync on as long as we ignore present fences.
-      mMoreSamplesNeeded = true;
+    if (mExternalIgnoreFences && ++mHwVsyncsSincePresent < kHwVsyncsAfterPresent) {
+        // Keep HW vsync on while frames are shown. The next one switches it on again.
+        mMoreSamplesNeeded = true;
     }
 
     if (!mMoreSamplesNeeded) {

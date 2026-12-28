@@ -77,6 +77,12 @@ private:
     std::vector<std::shared_ptr<android::FenceTime>> mUnfiredFences GUARDED_BY(mMutex);
 
     bool mMoreSamplesNeeded GUARDED_BY(mMutex) = false;
+
+    // Without reliable present fences HW vsync is the only source of timestamps. It stays on while
+    // frames are shown and for so many vsyncs after the last one, but not while nothing changes:
+    // it would wake the CPU and keep the display hardware running at every refresh.
+    static constexpr int kHwVsyncsAfterPresent = 20;
+    int mHwVsyncsSincePresent GUARDED_BY(mMutex) = 0;
     bool mPeriodConfirmationInProgress GUARDED_BY(mMutex) = false;
     DisplayModePtr mModePtrTransitioningTo GUARDED_BY(mMutex);
 
