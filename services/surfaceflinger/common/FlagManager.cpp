@@ -20,6 +20,8 @@
 #include <common/FlagManager.h>
 
 #include <SurfaceFlingerProperties.sysprop.h>
+#include <atomic>
+
 #include <android-base/parsebool.h>
 #include <android-base/parseint.h>
 #include <android-base/properties.h>
@@ -206,11 +208,22 @@ bool FlagManager::getServerConfigurableFlag(const char* experimentFlagName) cons
     const auto res = parseBool(value.c_str());
     return res.has_value() && res.value();
 }
-#define FLAG_MANAGER_SYSPROP_FLAG(name, defaultVal)                                      \
-    bool FlagManager::name() const {                                                     \
-        static const bool kFlagValue =                                                   \
-                base::GetBoolProperty("debug.sf." #name, /* default value*/ defaultVal); \
-        return kFlagValue;                                                               \
+// The values are kept in atomics that start with a constant, not in function-local statics that are
+// computed: each use of those checks a guard with an acquire barrier, which takes 120 cycles on some
+// 32-bit processors, and the flags are asked hundreds of times per frame. A bool doesn't need any
+// ordering, and computing it twice at the start does no harm.
+#define FLAG_MANAGER_CACHED(expression)                                 \
+    static std::atomic<int8_t> cached = -1;                             \
+    int8_t cachedValue = cached.load(std::memory_order_relaxed);        \
+    if (__builtin_expect(cachedValue < 0, 0)) {                         \
+        cachedValue = (expression) ? 1 : 0;                             \
+        cached.store(cachedValue, std::memory_order_relaxed);           \
+    }                                                                   \
+    return cachedValue != 0;
+
+#define FLAG_MANAGER_SYSPROP_FLAG(name, defaultVal)                               \
+    bool FlagManager::name() const {                                              \
+        FLAG_MANAGER_CACHED(base::GetBoolProperty("debug.sf." #name, defaultVal)) \
     }
 
 #define FLAG_MANAGER_LEGACY_SERVER_FLAG(name, syspropOverride, serverFlagName)              \
@@ -225,15 +238,14 @@ bool FlagManager::getServerConfigurableFlag(const char* experimentFlagName) cons
 
 #define FLAG_MANAGER_ACONFIG_INTERNAL(name, syspropOverride, owner)                            \
     bool FlagManager::name() const {                                                           \
-        static const std::optional<bool> debugOverride = getBoolProperty(syspropOverride);     \
-        static const bool value = getFlagValue([] { return owner ::name(); }, debugOverride);  \
         if (mUnitTestMode) {                                                                   \
             /*                                                                                 \
              * When testing, we don't want to rely on the cached `value` or the debugOverride. \
              */                                                                                \
             return owner ::name();                                                             \
         }                                                                                      \
-        return value;                                                                          \
+        FLAG_MANAGER_CACHED(getFlagValue([] { return owner ::name(); },                        \
+                                         getBoolProperty(syspropOverride)))                    \
     }
 
 #define FLAG_MANAGER_ACONFIG_FLAG(name, syspropOverride) \
