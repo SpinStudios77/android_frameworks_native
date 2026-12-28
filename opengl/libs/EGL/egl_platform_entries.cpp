@@ -1421,7 +1421,9 @@ EGLBoolean eglSwapBuffersWithDamageKHRImpl(EGLDisplay dpy, EGLSurface draw, cons
     }
 
     if (n_rects == 0) {
-        return s->cnx->egl.eglSwapBuffers(dp->disp.dpy, s->surface);
+        const EGLBoolean swapped = s->cnx->egl.eglSwapBuffers(dp->disp.dpy, s->surface);
+        if (swapped) s->delayNextFrame();
+        return swapped;
     }
 
     std::vector<android_native_rect_t> androidRects((size_t)n_rects);

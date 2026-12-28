@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <system/window.h>
+#include <utils/Timers.h>
 
 #include <atomic>
 #include <string>
@@ -182,6 +183,33 @@ private:
 
     egl_smpte2086_metadata egl_smpte2086_metadata;
     egl_cta861_3_metadata egl_cta861_3_metadata;
+
+public:
+    /**
+     * Delays the start of the app's next frame, called at the end of each swap.
+     *
+     * A game that is done early hands over its frame right after the compositor has collected
+     * the last one. The frame then waits a whole round, and the game reads the touches for the
+     * next one long before it can be shown. This lets the game sleep until it has just enough
+     * time for the compositor's next round, judged by the slowest of its last frames, so that
+     * it draws with the newest touches. Games that need most of a round, or that have a rhythm
+     * of their own, aren't delayed. The number of frames per second stays the same.
+     */
+    void delayNextFrame();
+
+private:
+    static constexpr int kWorkFrames = 64;               // the slowest of so many frames counts
+    static constexpr nsecs_t kSpareTime = 4'000'000;     // on top of it
+    static constexpr nsecs_t kMoreSpareTime = 2'000'000; // more of it after a frame that was late
+    static constexpr nsecs_t kMostSpareTime = 10'000'000;
+
+    nsecs_t workTimes[kWorkFrames] = {}; // how long the last frames took, without waiting
+    int frames = 0;                      // frames since the start or the last pause
+    int framesInTime = 0;                // since the last one that was late
+    nsecs_t spareTime = kSpareTime;
+    nsecs_t frameStart = 0;    // the app got back control
+    nsecs_t frameDeadline = 0; // round of the compositor that a delayed frame has to reach, or 0
+    bool delayAllowed = false; // not Android's own drawing, and not switched off
 };
 
 class egl_context_t : public egl_object_t {

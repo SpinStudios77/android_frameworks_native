@@ -14,15 +14,24 @@
  ** limitations under the License.
  */
 
+#define ATRACE_TAG ATRACE_TAG_GRAPHICS
+
 #include "egl_object.h"
 
 #include <GLES2/gl2ext.h>
 #include <cutils/properties.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <private/android_filesystem_config.h>
+#include <pthread.h>
 #include <string.h>
+#include <system/window.h>
+#include <time.h>
 #include <unistd.h>
+#include <utils/Timers.h>
+#include <utils/Trace.h>
 
+#include <algorithm>
 #include <sstream>
 
 namespace android {
@@ -99,6 +108,54 @@ void egl_surface_t::disconnect() {
         }
         connected = false;
     }
+}
+
+void egl_surface_t::delayNextFrame() {
+    const nsecs_t now = systemTime();
+    if (now - frameStart > ms2ns(100)) { // start, pause or loading
+        frames = 0;
+        frameDeadline = 0;
+    }
+    if (frames % 256 == 0) {
+        // Android's own drawing (HWUI) has this thread and follows the display's rhythm already.
+        char thread[16] = "";
+        pthread_getname_np(pthread_self(), thread, sizeof(thread));
+        delayAllowed = win && getuid() >= AID_APP_START && strcmp(thread, "RenderThread") != 0 &&
+                property_get_bool("debug.egl.delay_frames", true);
+        if (delayAllowed && frames == 0) native_window_enable_frame_timestamps(win, true);
+    }
+    if (delayAllowed) {
+        int waited = 0; // for a free buffer, in us
+        win->query(win, NATIVE_WINDOW_LAST_DEQUEUE_DURATION, &waited);
+        workTimes[frames % kWorkFrames] = now - frameStart - us2ns(waited);
+
+        if (frameDeadline && now > frameDeadline) {
+            framesInTime = 0;
+            spareTime = std::min(spareTime + kMoreSpareTime, kMostSpareTime);
+        } else if (++framesInTime % 600 == 0) {
+            spareTime = std::max(spareTime - kMoreSpareTime, kSpareTime);
+        }
+        frameDeadline = 0;
+
+        nsecs_t deadline, interval, latency;
+        if (frames >= kWorkFrames &&
+            native_window_get_compositor_timing(win, &deadline, &interval, &latency) == 0) {
+            const nsecs_t work = *std::max_element(workTimes, workTimes + kWorkFrames) + spareTime;
+            // This frame is collected at the deadline, the next one a round later.
+            const nsecs_t start = deadline + interval - work;
+            if (interval > 0 && work < interval && start - now > ms2ns(1) &&
+                start - now < interval * 2) {
+                ATRACE_NAME("delayNextFrame");
+                const timespec until = {.tv_sec = static_cast<time_t>(start / 1'000'000'000),
+                                        .tv_nsec = static_cast<long>(start % 1'000'000'000)};
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR) {
+                }
+                frameDeadline = deadline + interval;
+            }
+        }
+    }
+    frames++;
+    frameStart = systemTime();
 }
 
 EGLBoolean egl_surface_t::setSmpte2086Attribute(EGLint attribute, EGLint value) {
