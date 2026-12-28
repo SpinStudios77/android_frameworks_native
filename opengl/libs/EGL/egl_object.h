@@ -198,6 +198,28 @@ public:
     void delayNextFrame();
 
 private:
+    /**
+     * Notes when this frame was handed over, and finds out whether the compositor is a frame behind:
+     * it takes one per round and the app adds one per round, so a frame that once had to wait keeps
+     * all later ones waiting.
+     * @param handedOver when the app handed over the frame that was just swapped
+     * @param interval time between two rounds of the compositor
+     * @return whether the last frames each waited longer than one round and the app should leave out
+     *     a round now. The waiting frame is shown in it, so nothing is missing on the screen.
+     */
+    bool shouldCatchUp(nsecs_t handedOver, nsecs_t interval);
+
+    static constexpr int kKnownFrames = 8;       // frames whose times are remembered
+    static constexpr int kTimesDelay = 4;        // so many frames later the compositor's times are known
+    static constexpr int kFramesBehind = 8;      // so many in a row are no accident
+    static constexpr int kFirstCatchUpPause = 64; // frames; doubled each time it didn't last
+    static constexpr int kLongestCatchUpPause = 4096;
+
+    uint64_t knownIds[kKnownFrames] = {};
+    nsecs_t knownTimes[kKnownFrames] = {};
+    int framesBehind = 0;                     // in a row
+    int framesSinceCatchUp = 0;
+    int catchUpPause = kFirstCatchUpPause;
     static constexpr int kWorkFrames = 64;               // the slowest of so many frames counts
     static constexpr nsecs_t kSpareTime = 4'000'000;     // on top of it
     static constexpr nsecs_t kMoreSpareTime = 2'000'000; // more of it after a frame that was late

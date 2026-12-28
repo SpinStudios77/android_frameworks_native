@@ -110,11 +110,40 @@ void egl_surface_t::disconnect() {
     }
 }
 
+bool egl_surface_t::shouldCatchUp(nsecs_t handedOver, nsecs_t interval) {
+    uint64_t next = 0;
+    if (native_window_get_next_frame_id(win, &next) != 0 || next <= kKnownFrames) return false;
+    const uint64_t id = next - 1, old = id - kTimesDelay;
+    knownIds[id % kKnownFrames] = id;
+    knownTimes[id % kKnownFrames] = handedOver;
+    ++framesSinceCatchUp;
+    if (knownIds[old % kKnownFrames] != old) return false;
+
+    nsecs_t taken = NATIVE_WINDOW_TIMESTAMP_PENDING;
+    if (native_window_get_frame_timestamps(win, old, nullptr, nullptr, &taken, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr) != 0 ||
+        taken < 0) {
+        return false;
+    }
+    if (taken - knownTimes[old % kKnownFrames] <= interval + ms2ns(1)) {
+        framesBehind = 0;
+        if (framesSinceCatchUp > kLongestCatchUpPause) catchUpPause = kFirstCatchUpPause;
+        return false;
+    }
+    if (++framesBehind < kFramesBehind || framesSinceCatchUp < catchUpPause) return false;
+    // If the graphics chip needs that long, catching up doesn't last. Then try it less and less.
+    catchUpPause = std::min(catchUpPause * 2, kLongestCatchUpPause);
+    framesBehind = framesSinceCatchUp = 0;
+    return true;
+}
+
 void egl_surface_t::delayNextFrame() {
     const nsecs_t now = systemTime();
     if (now - frameStart > ms2ns(100)) { // start, pause or loading
         frames = 0;
         frameDeadline = 0;
+        framesBehind = framesSinceCatchUp = 0;
+        catchUpPause = kFirstCatchUpPause;
     }
     if (frames % 256 == 0) {
         // Android's own drawing (HWUI) has this thread and follows the display's rhythm already.
@@ -142,15 +171,18 @@ void egl_surface_t::delayNextFrame() {
             native_window_get_compositor_timing(win, &deadline, &interval, &latency) == 0) {
             const nsecs_t work = *std::max_element(workTimes, workTimes + kWorkFrames) + spareTime;
             // This frame is collected at the deadline, the next one a round later.
-            const nsecs_t start = deadline + interval - work;
+            nsecs_t start = deadline + interval - work;
+            if (interval > 0 && work < interval && shouldCatchUp(now - us2ns(waited), interval)) {
+                start += interval;
+            }
             if (interval > 0 && work < interval && start - now > ms2ns(1) &&
-                start - now < interval * 2) {
+                start - now < interval * 3) {
                 ATRACE_NAME("delayNextFrame");
                 const timespec until = {.tv_sec = static_cast<time_t>(start / 1'000'000'000),
                                         .tv_nsec = static_cast<long>(start % 1'000'000'000)};
                 while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR) {
                 }
-                frameDeadline = deadline + interval;
+                frameDeadline = start + work;
             }
         }
     }
