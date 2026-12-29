@@ -597,6 +597,8 @@ void layer_state_t::sanitize(int32_t permissions) {
 }
 
 void layer_state_t::merge(const layer_state_t& other) {
+    // The buffer from here is never shown if the other state brings one too.
+    const bool skipsBuffer = (what & eBufferChanged) && (other.what & eBufferChanged);
     if (other.what & ePositionChanged) {
         what |= ePositionChanged;
         x = other.x;
@@ -706,7 +708,15 @@ void layer_state_t::merge(const layer_state_t& other) {
     }
     if (other.what & eSurfaceDamageRegionChanged) {
         what |= eSurfaceDamageRegionChanged;
-        mNotDefCmpState.surfaceDamageRegion = other.mNotDefCmpState.surfaceDamageRegion;
+        // What had changed in a skipped buffer is new on the screen as well. A region with invalid
+        // bounds stands for the whole buffer.
+        Region& damage = mNotDefCmpState.surfaceDamageRegion;
+        const Region& otherDamage = other.mNotDefCmpState.surfaceDamageRegion;
+        if (!skipsBuffer || otherDamage.getBounds() == Rect::INVALID_RECT) {
+            damage = otherDamage;
+        } else if (damage.getBounds() != Rect::INVALID_RECT) {
+            damage.orSelf(otherDamage);
+        }
     }
     if (other.what & eApiChanged) {
         what |= eApiChanged;
