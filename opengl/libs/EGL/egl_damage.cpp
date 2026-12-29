@@ -45,6 +45,7 @@ struct HeldDamage {
     GLuint drawFramebuffer;  // framebuffer object that is drawn into, 0 = the window
     GLuint readFramebuffer;  // the same for reading
     EGLSurface agedSurface;  // the app has asked for the age of this surface's buffer
+    bool newBuffer;          // the answer was 0: nothing is in it yet, everything has to be drawn
 };
 
 thread_local HeldDamage tHeld;
@@ -334,13 +335,15 @@ void useSecondTable() {
 
 EGLint noteBufferAgeAsked(egl_surface_t* surface, const egl_context_t* context, EGLint driverAge) {
     tHeld.agedSurface = surface->surface;
+    tHeld.newBuffer = false;
     ANativeWindow* const window = surface->getNativeWindow();
     if (window == nullptr || context == nullptr ||
         context->version != egl_connection_t::GLESv2_INDEX || !driverForgetsDamage()) {
         return driverAge;
     }
     int age = 0;
-    if (!fetchBuffer(window) || window->query(window, NATIVE_WINDOW_BUFFER_AGE, &age) != 0) return 0;
+    if (!fetchBuffer(window) || window->query(window, NATIVE_WINDOW_BUFFER_AGE, &age) != 0) age = 0;
+    tHeld.newBuffer = age == 0;
     return age;
 }
 
@@ -352,11 +355,17 @@ bool holdDamage(EGLDisplay display, EGLSurface surface, const egl_context_t* con
         !driverForgetsDamage()) {
         return false;
     }
+    held.agedSurface = EGL_NO_SURFACE; // once per frame; the driver answers a second call
+    /*
+     * A new buffer has to be drawn completely, so there is no area to tell. The driver must not hear
+     * of it either: it only learns the window's new size when it gets the buffer, and until then it cuts
+     * the area to the old size. After a rotation, the right part of the window stayed empty.
+     */
+    if (held.newBuffer) return true;
     held.display = display;
     held.surface = surface;
     std::copy_n(rects, count * 4, held.rects);
     held.count = count;
-    held.agedSurface = EGL_NO_SURFACE; // once per frame; the driver answers a second call
     useSecondTable();
     return true;
 }
