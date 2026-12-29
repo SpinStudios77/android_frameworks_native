@@ -45,7 +45,7 @@ struct HeldDamage {
     GLuint drawFramebuffer;  // framebuffer object that is drawn into, 0 = the window
     GLuint readFramebuffer;  // the same for reading
     EGLSurface agedSurface;  // the app has asked for the age of this surface's buffer
-    bool newBuffer;          // the answer was 0: nothing is in it yet, everything has to be drawn
+    bool newBuffer;          // the answer was 0: everything has to be drawn
 };
 
 thread_local HeldDamage tHeld;
@@ -231,6 +231,8 @@ struct WatchedWindow {
     ANativeWindowBuffer* buffer; // fetched, but the driver hasn't asked for it yet; or null
     int fence;                   // of that buffer
     bool driverHasBuffer;        // for the next frame
+    int width, height;           // of the driver's buffer
+    int oddWidth, oddHeight;     // size of the window for which a buffer of another size came
 };
 
 std::mutex gWatchedLock;
@@ -249,15 +251,21 @@ int dequeueForDriver(ANativeWindow* window, ANativeWindowBuffer** buffer, int* f
         if (known.buffer != nullptr) {
             *buffer = known.buffer;
             *fence = known.fence;
+            known.width = known.buffer->width;
+            known.height = known.buffer->height;
             known.buffer = nullptr;
             return 0;
         }
         dequeue = known.dequeue;
     }
     const int result = dequeue(window, buffer, fence);
-    if (result != 0) {
-        std::lock_guard<std::mutex> lock(gWatchedLock);
-        gWatched[window].driverHasBuffer = false;
+    std::lock_guard<std::mutex> lock(gWatchedLock);
+    WatchedWindow& known = gWatched[window];
+    if (result == 0) {
+        known.width = (*buffer)->width;
+        known.height = (*buffer)->height;
+    } else {
+        known.driverHasBuffer = false;
     }
     return result;
 }
@@ -287,12 +295,45 @@ int cancelForDriver(ANativeWindow* window, ANativeWindowBuffer* buffer, int fenc
 }
 
 /**
+ * Gives a buffer back that was fetched here, if there is one. The driver then fetches one itself.
+ * @param window the window
+ */
+void giveBack(ANativeWindow* window) {
+    WatchedWindow old = {};
+    {
+        std::lock_guard<std::mutex> lock(gWatchedLock);
+        const auto found = gWatched.find(window);
+        if (found == gWatched.end() || found->second.buffer == nullptr) return;
+        old = found->second;
+        found->second.buffer = nullptr;
+    }
+    old.cancel(window, old.buffer, old.fence);
+}
+
+/**
+ * Asks whether the pictures of a window are drawn turned, as in landscape on a portrait screen. The driver
+ * turns everything itself then, but not the area for eglSetDamageRegionKHR(): it cuts that to the size of
+ * the turned buffer. The right part of the window stayed black.
+ * @param window the window
+ * @return whether it is turned; also if nobody knows
+ */
+bool isTurned(ANativeWindow* window) {
+    int hint = 0;
+    return window->query(window, NATIVE_WINDOW_TRANSFORM_HINT, &hint) != 0 || hint != 0;
+}
+
+/**
  * Makes sure that the buffer for the next frame has been fetched, by the driver or here. The driver
  * does it when the frame is handed over, but also when the app has used the GPU between two frames.
  * @param window the window
- * @return whether there is one, and its true age is known
+ * @return whether there is one of the window's size, so that its age says something
  */
 bool fetchBuffer(ANativeWindow* window) {
+    int width = 0, height = 0;
+    if (window->query(window, NATIVE_WINDOW_WIDTH, &width) != 0 ||
+        window->query(window, NATIVE_WINDOW_HEIGHT, &height) != 0) {
+        return false;
+    }
     decltype(ANativeWindow::dequeueBuffer) dequeue;
     {
         std::lock_guard<std::mutex> lock(gWatchedLock);
@@ -310,17 +351,33 @@ bool fetchBuffer(ANativeWindow* window) {
             return false;
         }
         const WatchedWindow& known = gWatched[window];
-        if (known.buffer != nullptr || known.driverHasBuffer) return true;
-        dequeue = known.dequeue;
+        if (known.driverHasBuffer) return known.width == width && known.height == height;
+        // The app or the driver wants buffers of another size than the window's: leave that to them.
+        if (known.buffer == nullptr && known.oddWidth == width && known.oddHeight == height) return false;
+        dequeue = known.buffer == nullptr ? known.dequeue : nullptr;
     }
     ANativeWindowBuffer* buffer = nullptr;
     int fence = -1;
-    if (dequeue(window, &buffer, &fence) != 0) return false; // the driver will notice it, too
-    std::lock_guard<std::mutex> lock(gWatchedLock);
-    WatchedWindow& known = gWatched[window];
-    known.buffer = buffer;
-    known.fence = fence;
-    return true;
+    if (dequeue != nullptr && dequeue(window, &buffer, &fence) != 0) return false; // the driver will notice it, too
+    {
+        std::lock_guard<std::mutex> lock(gWatchedLock);
+        WatchedWindow& known = gWatched[window];
+        if (dequeue != nullptr) {
+            known.buffer = buffer;
+            known.fence = fence;
+        }
+        if (known.buffer->width == width && known.buffer->height == height) {
+            known.oddWidth = known.oddHeight = 0;
+            return true;
+        }
+        if (dequeue != nullptr) {
+            known.oddWidth = width;
+            known.oddHeight = height;
+        }
+    }
+    // It waited while the window got another size, or the driver hasn't asked for the new size yet.
+    giveBack(window);
+    return false;
 }
 
 /** Changes to the second table. The context has to be current. */
@@ -342,7 +399,11 @@ EGLint noteBufferAgeAsked(egl_surface_t* surface, const egl_context_t* context, 
         return driverAge;
     }
     int age = 0;
-    if (!fetchBuffer(window) || window->query(window, NATIVE_WINDOW_BUFFER_AGE, &age) != 0) age = 0;
+    if (isTurned(window)) {
+        giveBack(window);
+    } else if (!fetchBuffer(window) || window->query(window, NATIVE_WINDOW_BUFFER_AGE, &age) != 0) {
+        age = 0;
+    }
     tHeld.newBuffer = age == 0;
     return age;
 }
@@ -357,9 +418,8 @@ bool holdDamage(EGLDisplay display, EGLSurface surface, const egl_context_t* con
     }
     held.agedSurface = EGL_NO_SURFACE; // once per frame; the driver answers a second call
     /*
-     * A new buffer has to be drawn completely, so there is no area to tell. The driver must not hear
-     * of it either: it only learns the window's new size when it gets the buffer, and until then it cuts
-     * the area to the old size. After a rotation, the right part of the window stayed empty.
+     * Everything has to be drawn, so there is no area to tell. The driver must not hear of it either: it
+     * would cut the area if the window is turned, see isTurned(), or has just got another size.
      */
     if (held.newBuffer) return true;
     held.display = display;
