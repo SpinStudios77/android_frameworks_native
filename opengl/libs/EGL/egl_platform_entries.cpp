@@ -42,6 +42,7 @@
 #include "EGL/egl.h"
 #include "EGL/eglext.h"
 #include "EGL/eglext_angle.h"
+#include "egl_damage.h"
 #include "egl_display.h"
 #include "egl_layers.h"
 #include "egl_object.h"
@@ -876,6 +877,7 @@ EGLBoolean eglDestroySurfaceImpl(EGLDisplay dpy, EGLSurface surface) {
     egl_surface_t* const s = get_surface(surface);
     EGLBoolean result = s->cnx->egl.eglDestroySurface(dp->disp.dpy, s->surface);
     if (result == EGL_TRUE) {
+        forgetSurface(s);
         _s.terminate();
     }
     return result;
@@ -889,7 +891,7 @@ EGLBoolean eglQuerySurfaceImpl(EGLDisplay dpy, EGLSurface surface, EGLint attrib
     SurfaceRef _s(dp, surface);
     if (!_s.get()) return setError(EGL_BAD_SURFACE, (EGLBoolean)EGL_FALSE);
 
-    egl_surface_t const* const s = get_surface(surface);
+    egl_surface_t* const s = get_surface(surface);
     if (s->getColorSpaceAttribute(attribute, value)) {
         return EGL_TRUE;
     } else if (s->getSmpte2086Attribute(attribute, value)) {
@@ -897,7 +899,12 @@ EGLBoolean eglQuerySurfaceImpl(EGLDisplay dpy, EGLSurface surface, EGLint attrib
     } else if (s->getCta8613Attribute(attribute, value)) {
         return EGL_TRUE;
     }
-    return s->cnx->egl.eglQuerySurface(dp->disp.dpy, s->surface, attribute, value);
+    const EGLBoolean result =
+            s->cnx->egl.eglQuerySurface(dp->disp.dpy, s->surface, attribute, value);
+    if (attribute == EGL_BUFFER_AGE_EXT && result == EGL_TRUE) {
+        *value = noteBufferAgeAsked(s, get_context(egl_tls_t::getContext()), *value);
+    }
+    return result;
 }
 
 void EGLAPI eglBeginFrameImpl(EGLDisplay dpy, EGLSurface surface) {
@@ -1092,6 +1099,7 @@ EGLBoolean eglMakeCurrentImpl(EGLDisplay dpy, EGLSurface draw, EGLSurface read, 
     if (result == EGL_TRUE) {
         if (c) {
             setGLHooksThreadSpecific(c->cnx->hooks[c->version]);
+            resumeHeldDamage(impl_draw, c);
             egl_tls_t::setContext(ctx);
             _c.acquire();
             _r.acquire();
@@ -1271,6 +1279,7 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddressImpl(const char* procn
                     // Track the top most entry point return the extension forwarder
                     cnx->hooks[egl_connection_t::GLESv1_INDEX]->ext.extensions[slot] =
                             cnx->hooks[egl_connection_t::GLESv2_INDEX]->ext.extensions[slot] = addr;
+                    setDamageExtensionHook(slot, addr);
                     addr = gExtensionForwarders[slot];
 
                     // Remember the slot for this extension
@@ -1303,6 +1312,7 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddressImpl(const char* procn
         // Track the top most entry point and return the extension forwarder
         cnx->hooks[egl_connection_t::GLESv1_INDEX]->ext.extensions[ext_slot] =
                 cnx->hooks[egl_connection_t::GLESv2_INDEX]->ext.extensions[ext_slot] = addr;
+        setDamageExtensionHook(ext_slot, addr);
         addr = gExtensionForwarders[ext_slot];
     }
 
@@ -1395,6 +1405,7 @@ EGLBoolean eglSwapBuffersWithDamageKHRImpl(EGLDisplay dpy, EGLSurface draw, cons
         return setError(EGL_BAD_PARAMETER, (EGLBoolean)EGL_FALSE);
 
     egl_surface_t* const s = get_surface(draw);
+    finishHeldDamage(s->surface);
 
     if (CC_UNLIKELY(dp->traceGpuCompletion)) {
         EGLSyncKHR sync = eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, nullptr);
@@ -2230,6 +2241,11 @@ EGLBoolean eglSetDamageRegionKHRImpl(EGLDisplay dpy, EGLSurface surface, EGLint*
 
     egl_surface_t const* const s = get_surface(surface);
     if (s->cnx->egl.eglSetDamageRegionKHR) {
+        const egl_context_t* const c = get_context(egl_tls_t::getContext());
+        if (holdDamage(dp->disp.dpy, s->surface, c, c != nullptr && c->draw == surface, rects,
+                       n_rects)) {
+            return EGL_TRUE;
+        }
         return s->cnx->egl.eglSetDamageRegionKHR(dp->disp.dpy, s->surface, rects, n_rects);
     }
 

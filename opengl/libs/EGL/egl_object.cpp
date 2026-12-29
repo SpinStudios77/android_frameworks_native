@@ -16,6 +16,7 @@
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
+#include "egl_damage.h"
 #include "egl_object.h"
 
 #include <GLES2/gl2ext.h>
@@ -98,6 +99,7 @@ egl_surface_t::~egl_surface_t() {
 
 void egl_surface_t::disconnect() {
     if (win != nullptr && connected) {
+        forgetWindow(win);
         // NOTE: When using Vulkan backend, the Vulkan runtime makes all the
         // native_window_* calls, so don't do them here.
         if (!cnx->angleLoaded) {
