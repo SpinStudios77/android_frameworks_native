@@ -1627,5 +1627,365 @@ size_t copyUniformBlockOperands(std::string& src) {
     return calls.size();
 }
 
+namespace {
+
+// replaceConstantTables(): tables with more numbers than this stay as they are, the compiler mixes
+// them up in the function, too.
+constexpr size_t kMaxTableNumbers = 256;
+
+/** @brief Text that takes the place of some tokens. */
+struct TableEdit {
+    size_t begin; // in the source; edits don't overlap
+    size_t end;
+    std::string text;
+};
+
+/** @brief  Whether a word is a type that a table can have. @param v the word @return true if so */
+bool isTableType(std::string_view v) {
+    static const std::set<std::string_view> kTypes = {
+            "float", "vec2",  "vec3",  "vec4",  "int",   "ivec2", "ivec3", "ivec4",
+            "uint",  "uvec2", "uvec3", "uvec4", "bool",  "bvec2", "bvec3", "bvec4",
+            "mat2",  "mat3",  "mat4",  "mat2x3", "mat2x4", "mat3x2", "mat3x4", "mat4x2",
+            "mat4x3", "mat2x2", "mat3x3", "mat4x4"};
+    return kTypes.count(v) > 0;
+}
+
+/** @brief  Whether a token is a name or keyword. @param v the token @return true if so */
+bool isWord(std::string_view v) {
+    return !v.empty() && (isalpha(static_cast<unsigned char>(v[0])) || v[0] == '_');
+}
+
+/**
+ * @brief  Text of some tokens without comments and line breaks
+ * @param  src the shader
+ * @param  t its tokens
+ * @param  first,last the first one, one past the last
+ * @return the text; tokens that touched each other still do (1.0e-5 is three tokens)
+ */
+std::string plainText(const std::string& src, const std::vector<Token>& t, size_t first,
+                      size_t last) {
+    std::string out;
+    for (size_t i = first; i < last; i++) {
+        if (i > first && t[i].begin != t[i - 1].end) out += ' ';
+        out.append(src, t[i].begin, t[i].end - t[i].begin);
+    }
+    return out;
+}
+
+/**
+ * @brief  A choice between values as nested ?:, so that none of the choices is far away
+ * @param  values all values
+ * @param  first,last the first one to choose from, one past the last
+ * @return the expression; the number is in "i"
+ */
+std::string chooseValue(const std::vector<std::string>& values, size_t first, size_t last) {
+    if (last - first == 1) return "(" + values[first] + ")";
+    const size_t middle = (first + last + 1) / 2;
+    return "(i < " + std::to_string(middle) + " ? " + chooseValue(values, first, middle) + " : " +
+            chooseValue(values, middle, last) + ")";
+}
+
+/** @brief Names of all macros. @param src the shader @return what the lines with #define define */
+std::set<std::string> macroNames(const std::string& src) {
+    std::set<std::string> out;
+    for (size_t i = src.find("define"); i != std::string::npos; i = src.find("define", i + 6)) {
+        size_t b = i + 6;
+        while (b < src.size() && (src[b] == ' ' || src[b] == '\t')) b++;
+        size_t e = b;
+        while (e < src.size() && (isalnum(static_cast<unsigned char>(src[e])) || src[e] == '_')) {
+            e++;
+        }
+        if (e > b) out.insert(src.substr(b, e - b));
+    }
+    return out;
+}
+
+/**
+ * @brief  Names of functions that can change what they are given
+ * @param  t tokens of the shader
+ * @return those of GLSL ES and those of the shader with out or inout parameters
+ */
+std::set<std::string_view> changingFunctions(const std::vector<Token>& t) {
+    std::set<std::string_view> out = {"modf",       "frexp",         "uaddCarry",
+                                      "usubBorrow", "umulExtended",  "imulExtended"};
+    for (size_t i = 0; i + 1 < t.size(); i++) {
+        if (!isWord(t[i].text) || t[i + 1].text != "(") continue;
+        for (size_t j = i + 2; j < t.size() && t[j].text != ")" && t[j].text != "("; j++) {
+            if (t[j].text == "out" || t[j].text == "inout") out.insert(t[i].text);
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief  Function that a token is in the brackets of
+ * @param  t tokens of the shader
+ * @param  i the token
+ * @return the word in front of the innermost open "(", empty if there is none
+ */
+std::string_view callAround(const std::vector<Token>& t, size_t i) {
+    int depth = 0;
+    while (i-- > 1) {
+        const std::string_view v = t[i].text;
+        if (v == ")" || v == "]") depth++;
+        if ((v == "(" || v == "[") && depth-- == 0) return v == "(" ? t[i - 1].text : "";
+        if (v == ";" || v == "{" || v == "}") break;
+    }
+    return "";
+}
+
+/** @brief A table: a constant array, or one that nobody changes after its declaration. */
+struct Table {
+    std::string_view name;
+    std::string precision; // "highp " etc., empty for the default one
+    std::string_view type;
+    std::vector<std::string> values;
+    size_t next; // the token after the declaration
+};
+
+/**
+ * @brief  Reads the declaration of a table: `[const] [precision] type name[] = type[](...);` or
+ *         `[const] [precision] type[] name = type[](...);`
+ * @param  src the shader
+ * @param  t its tokens
+ * @param  i the first token of a statement
+ * @param  known names that mean the same everywhere: global constants and macros
+ * @param  table gets the table
+ * @return false if there is none, or if its values aren't constants that are known everywhere
+ */
+bool readTable(const std::string& src, const std::vector<Token>& t, size_t i,
+               const std::set<std::string>& known, Table& table) {
+    const size_t start = i, n = t.size();
+    const auto is = [&](std::string_view v) { return i < n && t[i].text == v; };
+    const auto brackets = [&] { // [] or [size]
+        if (!is("[")) return false;
+        while (i < n && t[i].text != "]") i++;
+        return ++i < n;
+    };
+    if (is("const")) i++;
+    table.precision.clear();
+    if (is("highp") || is("mediump") || is("lowp")) table.precision = std::string(t[i++].text) + " ";
+    if (i >= n || !isTableType(t[i].text)) return false;
+    table.type = t[i++].text;
+    const bool early = is("[");
+    if (early && !brackets()) return false;
+    if (i >= n || !isWord(t[i].text)) return false;
+    table.name = t[i++].text;
+    if (!early && !brackets()) return false;
+    if (!is("=")) return false;
+    i++;
+    if (!is(table.type)) return false;
+    i++;
+    if (!brackets() || !is("(")) return false;
+    const size_t open = i++;
+    int depth = 1;
+    size_t value = i;
+    table.values.clear();
+    for (; i < n && depth > 0; i++) {
+        const std::string_view v = t[i].text;
+        if (v == "(" || v == "[") depth++;
+        if (v == ")" || v == "]") depth--;
+        if ((v == "," && depth == 1) || depth == 0) {
+            if (i == value) return false;
+            table.values.push_back(plainText(src, t, value, i));
+            value = i + 1;
+        } else if (isWord(v) && !isTableType(v) && v != "true" && v != "false" &&
+                   !(i + 1 < n && t[i + 1].text == "(") && !known.count(std::string(v))) {
+            return false; // could be a variable, or a constant that only this function knows
+        } else if (v == ";" || v == "{" || v == "}") {
+            return false;
+        }
+    }
+    if (depth || !is(";")) return false;
+    if (src.find('#', t[start].begin) < t[i].end) return false; // depends on the preprocessor
+    table.next = i + 1;
+    size_t numbers = table.values.size(); // vec3: 3, mat2x4: 8, mat3: 9
+    const size_t digit = table.type.find_first_of("234");
+    if (digit != std::string_view::npos) {
+        const size_t columns = table.type[digit] - '0', last = table.type.back() - '0';
+        numbers *= table.type[0] == 'm' ? columns * last : columns;
+    }
+    return i > open && table.values.size() >= 2 && numbers <= kMaxTableNumbers;
+}
+
+} // namespace
+
+size_t replaceConstantTables(std::string& src) {
+    if (src.find("#version 3") == std::string::npos || src.find('[') == std::string::npos) return 0;
+    const std::vector<Token> t = tokenize(src);
+    std::set<std::string> known = macroNames(src);
+    const std::set<std::string_view> changing = changingFunctions(t);
+    std::set<std::string_view> constants; // all, also those of functions
+    for (size_t i = 0; i < t.size(); i++) {
+        for (size_t j = i + 1; t[i].text == "const" && j < t.size() && t[j].text != ";"; j++) {
+            if (t[j].text != "=" && t[j].text != "[") continue;
+            if (isWord(t[j - 1].text) && !isTableType(t[j - 1].text)) constants.insert(t[j - 1].text);
+            if (t[j].text == "=") break;
+        }
+    }
+    std::vector<TableEdit> edits;
+    size_t count = 0, function = 0; // the first token of the global declaration that i is in
+    int depth = 0, round = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        const std::string_view v = t[i].text;
+        if (v == "{") depth++;
+        if (v == "}") depth--;
+        if (v == "(") round++;
+        if (v == ")") round--;
+        if (i > 0 && depth == 0 && round == 0 && (t[i - 1].text == ";" || t[i - 1].text == "}")) {
+            function = i;
+        }
+        const bool begins = round == 0 &&
+                (i == 0 || t[i - 1].text == ";" || t[i - 1].text == "{" || t[i - 1].text == "}");
+        if (!begins) continue;
+        if (depth == 0 && v == "const") { // const type name = ...
+            for (size_t j = i + 1; j < t.size() && t[j].text != ";"; j++) {
+                if (t[j].text == "=" || t[j].text == "[") {
+                    if (isWord(t[j - 1].text)) known.insert(std::string(t[j - 1].text));
+                    break;
+                }
+            }
+        }
+        Table table;
+        if (!readTable(src, t, i, known, table)) continue;
+
+        /* All places that read an entry, up to the end of the block that the table is in. */
+        const std::string call = "lineage_table" + std::to_string(count);
+        std::vector<TableEdit> reads;
+        bool good = true;
+        int level = 0;
+        for (size_t j = table.next; j < t.size() && level >= 0 && good; j++) {
+            if (t[j].text == "{") level++;
+            if (t[j].text == "}") level--;
+            if (t[j].text != table.name) continue;
+            const std::string_view before = t[j - 1].text;
+            if ((isWord(before) && before != "return" && before != "else" && before != "in") ||
+                before == "]") {
+                good = false; // another variable with this name
+                break;
+            }
+            if (j + 1 >= t.size() || t[j + 1].text != "[") {
+                good = v == "const"; // as a whole; a variable might be changed there
+                continue;
+            }
+            size_t end = j + 2;
+            for (int inner = 1; end < t.size(); end++) {
+                if (t[end].text == "[") inner++;
+                if (t[end].text == "]" && --inner == 0) break;
+            }
+            if (end + 1 >= t.size()) {
+                good = false;
+                break;
+            }
+            if (v != "const") {
+                /* Only if it is read: not a[i] = x, a[i].x += y, a[i]++, f(a[i]). */
+                size_t k = end + 1;
+                while (k < t.size() && t[k].text == "[") {
+                    while (k < t.size() && t[k].text != "]") k++;
+                    k++;
+                }
+                if (k < t.size() && t[k].text[0] == '.') k++;
+                const std::string_view a = k < t.size() ? t[k].text : "";
+                const std::string_view b = k + 1 < t.size() ? t[k + 1].text : "";
+                const bool changes = (a == "=" && b != "=") ||
+                        ((a == "+" || a == "-") && (b == a || b == "=")) ||
+                        ((a == "*" || a == "/" || a == "%" || a == "&" || a == "|" || a == "^") &&
+                         b == "=") ||
+                        ((a == "<" || a == ">") && b == a && k + 2 < t.size() &&
+                         t[k + 2].text == "=") ||
+                        ((before == "+" || before == "-") && j >= 2 && t[j - 2].text == before) ||
+                        ((before == "(" || before == ",") && (a == ")" || a == ",") &&
+                         changing.count(callAround(t, j)));
+                if (changes) {
+                    good = false;
+                    break;
+                }
+            }
+            /* a[3] is right already, and a function's result isn't a constant any more. */
+            size_t statement = j;
+            while (statement > 0 && t[statement - 1].text != ";" && t[statement - 1].text != "{" &&
+                   t[statement - 1].text != "}") {
+                statement--;
+            }
+            const bool fixed = std::all_of(t.begin() + j + 2, t.begin() + end, [&](const Token& x) {
+                return !isWord(x.text) || constants.count(x.text);
+            });
+            if (fixed || t[statement].text == "const") continue;
+            reads.push_back({t[j].begin, t[j + 1].end, call + "(int("});
+            reads.push_back({t[end].begin, t[end].end, "))"});
+        }
+        if (!good || reads.empty()) continue;
+
+        const size_t place = depth == 0 ? t[table.next - 1].end : t[function].begin;
+        edits.push_back({place, place,
+                         " " + table.precision + std::string(table.type) + " " + call +
+                                 "(highp int i) { return " +
+                                 chooseValue(table.values, 0, table.values.size()) + "; } "});
+        edits.insert(edits.end(), reads.begin(), reads.end());
+        count++;
+    }
+    std::stable_sort(edits.begin(), edits.end(),
+                     [](const TableEdit& a, const TableEdit& b) { return a.begin > b.begin; });
+    for (const TableEdit& e : edits) src.replace(e.begin, e.end - e.begin, e.text);
+    return count;
+}
+
+size_t markLargeLiterals(std::string& src) {
+    if (src.find("#version 3") == std::string::npos) return 0;
+    size_t count = 0;
+    for (size_t i = 0; (i = src.find("0x", i)) != std::string::npos || i == 0;) {
+        if (i == std::string::npos) break;
+        size_t e = i + 2;
+        while (e < src.size() && isxdigit(static_cast<unsigned char>(src[e]))) e++;
+        size_t digit = i + 2;
+        while (digit < e && src[digit] == '0') digit++;
+        const auto part = [&](size_t at) {
+            return at < src.size() && (isalnum(static_cast<unsigned char>(src[at])) || src[at] == '_');
+        };
+        /* Not in a line like #if or #line: there it has to stay a number. */
+        size_t line = src.rfind('\n', i);
+        line = line == std::string::npos ? 0 : line + 1;
+        while (line < i && isspace(static_cast<unsigned char>(src[line]))) line++;
+        bool directive = src[line] == '#';
+        if (directive) {
+            line = src.find_first_not_of(" \t", line + 1);
+            directive = src.compare(line, 6, "define") != 0 ||
+                    src.find("#if ") != std::string::npos || src.find("#elif") != std::string::npos;
+        }
+        if (e - digit == 8 && src[digit] >= '8' && !part(e) && !(i > 0 && part(i - 1)) &&
+            !directive) {
+            const std::string text = "int(" + src.substr(i, e - i) + "u)";
+            src.replace(i, e - i, text);
+            i += text.size();
+            count++;
+        } else {
+            i = e;
+        }
+    }
+    return count;
+}
+
+size_t dropUnknownPragmas(std::string& src) {
+    size_t count = 0;
+    for (size_t i = 0; i < src.size();) {
+        size_t end = src.find('\n', i);
+        if (end == std::string::npos) end = src.size();
+        size_t p = src.find_first_not_of(" \t\r", i);
+        if (p < end && src[p] == '#') {
+            p = src.find_first_not_of(" \t", p + 1);
+            if (p < end && src.compare(p, 6, "pragma") == 0) {
+                const std::string_view rest = std::string_view(src).substr(p + 6, end - p - 6);
+                if (rest.find("STDGL") == std::string_view::npos &&
+                    (rest.empty() || rest.back() != '\\')) {
+                    for (size_t j = i; j < end; j++) src[j] = ' ';
+                    count++;
+                }
+            }
+        }
+        i = end + 1;
+    }
+    return count;
+}
+
 } // namespace gles
 } // namespace android

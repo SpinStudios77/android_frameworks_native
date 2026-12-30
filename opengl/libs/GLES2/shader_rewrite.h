@@ -127,5 +127,39 @@ size_t replaceFloatBitsToUint(std::string& src);
  */
 size_t copyUniformBlockOperands(std::string& src);
 
+/**
+ * @brief  Replaces accesses to tables of constants (`const float a[4] = float[](...); ... a[i]`)
+ *         with calls of functions that choose the value with nested ?:.
+ *
+ * The compiler for Adreno 3xx gives wrong values for entries of constant arrays whose number is
+ * calculated: always for float, int and uint, for the others in vertex shaders and functions. An
+ * array without `const` that only gets constants even makes it end the whole app ("ENCODE FATAL
+ * ERROR"). Accesses with a fixed number are right and stay.
+ *
+ * @param  src shader source, modified in place (GLSL ES 3.00 and later).
+ * @return number of tables replaced.
+ */
+size_t replaceConstantTables(std::string& src);
+
+/**
+ * @brief  Writes 0xFFFFFFFF as int(0xFFFFFFFFu), and all others with the highest bit set.
+ *
+ * GLSL ES allows them as signed numbers; the compiler for Adreno 3xx ends with "Integer overflow".
+ *
+ * @param  src shader source, modified in place (GLSL ES 3.00 and later).
+ * @return number of literals changed.
+ */
+size_t markLargeLiterals(std::string& src);
+
+/**
+ * @brief  Blanks #pragma lines, except those for STDGL.
+ *
+ * Unknown ones have to be ignored; the compiler for Adreno 3xx refuses the shader instead.
+ *
+ * @param  src shader source, modified in place.
+ * @return number of lines removed.
+ */
+size_t dropUnknownPragmas(std::string& src);
+
 } // namespace gles
 } // namespace android

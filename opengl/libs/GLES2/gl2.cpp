@@ -421,6 +421,14 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  *   first text. Such calls go through functions that get the member as a parameter
  *   (see shader_rewrite.cpp).
  *
+ * - Adreno 3xx: an entry of a constant array is wrong if its number is calculated, e.g. in
+ *   dither patterns and filter kernels, and an array without `const` that only gets
+ *   constants makes the compiler end the app. The accesses become functions that choose
+ *   the value with ?: (see shader_rewrite.cpp).
+ *
+ * - Adreno 3xx: 0xFFFFFFFF without a u and unknown #pragma lines make the compiler refuse
+ *   the shader, although both are allowed (see shader_rewrite.cpp).
+ *
  * Each rewrite only happens when the current driver needs it.
  */
 
@@ -450,6 +458,8 @@ enum : int {
     kQuirkFloatBitsToUint = 1 << 5,
     kQuirkCopyBlockOperands = 1 << 6,
     kQuirkBlitOrder = 1 << 7, // not about shaders, see blit_order.h
+    kQuirkConstantTables = 1 << 8,
+    kQuirkStrictParser = 1 << 9,
 };
 
 static int shaderSourceQuirks() {
@@ -470,7 +480,8 @@ static int shaderSourceQuirks() {
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
             q |= kQuirkControlFlow | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
                     kQuirkPoolVertexLiterals | kQuirkFloatBitsToUint |
-                    kQuirkCopyBlockOperands | kQuirkBlitOrder;
+                    kQuirkCopyBlockOperands | kQuirkBlitOrder | kQuirkConstantTables |
+                    kQuirkStrictParser;
             ALOGI("glShaderSource: %s, simplifying loops and switches, flattening long "
                   "if/else chains, promoting uniform block members to highp and copying "
                   "them for pow() etc., pooling vertex shader literals, replacing "
@@ -506,6 +517,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
 
     bool hasEssl3 = false, hasFlow = false, hasUniform = false, hasElse = false;
     bool hasPosition = false, hasBitsToUint = false;
+    bool hasTable = false, hasHex = false, hasPragma = false;
     for (GLsizei i = 0; i < count; i++) {
         const std::string_view p = piece(i);
         hasEssl3 = hasEssl3 || p.find(kEssl3) != std::string_view::npos;
@@ -517,8 +529,13 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         hasElse = hasElse || p.find("else") != std::string_view::npos;
         hasPosition = hasPosition || p.find("gl_Position") != std::string_view::npos;
         hasBitsToUint = hasBitsToUint || p.find("floatBitsToUint") != std::string_view::npos;
+        hasTable = hasTable || p.find("](") != std::string_view::npos ||
+                p.find("] (") != std::string_view::npos;
+        hasHex = hasHex || p.find("0x") != std::string_view::npos;
+        hasPragma = hasPragma || p.find("pragma") != std::string_view::npos;
     }
-    if (!hasEssl3 && !hasFlow && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint) {
+    if (!hasEssl3 && !hasFlow && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint &&
+        !hasTable && !hasHex && !hasPragma) {
         return __glShaderSource(shader, count, string, length);
     }
     const int quirks = shaderSourceQuirks();
@@ -529,7 +546,9 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     const bool pool = hasPosition && (quirks & kQuirkPoolVertexLiterals);
     const bool bits = hasBitsToUint && (quirks & kQuirkFloatBitsToUint);
     const bool copy = hasUniform && (quirks & kQuirkCopyBlockOperands);
-    if (!essl3 && !flow && !highp && !chains && !pool && !bits && !copy) {
+    const bool tables = hasTable && (quirks & kQuirkConstantTables);
+    const bool parser = (hasHex || hasPragma) && (quirks & kQuirkStrictParser);
+    if (!essl3 && !flow && !highp && !chains && !pool && !bits && !copy && !tables && !parser) {
         return __glShaderSource(shader, count, string, length);
     }
 
@@ -545,11 +564,22 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
             src.replace(pos + kBaseLen, kEssl3Len - kBaseLen, kEssl3Len - kBaseLen, ' ');
         }
     }
+    if (parser) {
+        android::gles::dropUnknownPragmas(src);
+    }
     if (flow) {
         android::gles::simplifyControlFlow(src);
     }
-    if (chains) {
+    if (tables) {
         // Inserts text, like the others from here on: after the offset-preserving rewrite above.
+        if (const size_t n = android::gles::replaceConstantTables(src)) {
+            ALOGI("glShaderSource: replaced %zu table(s) of constants in shader %u", n, shader);
+        }
+    }
+    if (parser) {
+        android::gles::markLargeLiterals(src);
+    }
+    if (chains) {
         if (const size_t n = android::gles::flattenIfElseChains(src)) {
             ALOGI("glShaderSource: flattened %zu long if/else chain(s) in shader %u", n, shader);
         }
