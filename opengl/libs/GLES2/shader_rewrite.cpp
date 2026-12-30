@@ -1930,39 +1930,142 @@ size_t replaceConstantTables(std::string& src) {
     return count;
 }
 
-size_t markLargeLiterals(std::string& src) {
-    if (src.find("#version 3") == std::string::npos) return 0;
-    size_t count = 0;
-    for (size_t i = 0; (i = src.find("0x", i)) != std::string::npos || i == 0;) {
-        if (i == std::string::npos) break;
-        size_t e = i + 2;
-        while (e < src.size() && isxdigit(static_cast<unsigned char>(src[e]))) e++;
-        size_t digit = i + 2;
-        while (digit < e && src[digit] == '0') digit++;
-        const auto part = [&](size_t at) {
-            return at < src.size() && (isalnum(static_cast<unsigned char>(src[at])) || src[at] == '_');
-        };
-        /* Not in a line like #if or #line: there it has to stay a number. */
-        size_t line = src.rfind('\n', i);
-        line = line == std::string::npos ? 0 : line + 1;
-        while (line < i && isspace(static_cast<unsigned char>(src[line]))) line++;
-        bool directive = src[line] == '#';
-        if (directive) {
-            line = src.find_first_not_of(" \t", line + 1);
-            directive = src.compare(line, 6, "define") != 0 ||
-                    src.find("#if ") != std::string::npos || src.find("#elif") != std::string::npos;
+namespace {
+
+/** @brief A whole number in a shader. */
+struct IntegerLiteral {
+    uint32_t bits;
+    bool isUnsigned;
+};
+
+/**
+ * @brief  Reads a whole number
+ * @param  v a token
+ * @param  out gets the number
+ * @return false if it's something else, or too large
+ */
+bool readInteger(std::string_view v, IntegerLiteral& out) {
+    if (v.empty() || !isdigit(static_cast<unsigned char>(v[0]))) return false;
+    out.isUnsigned = v.back() == 'u' || v.back() == 'U';
+    if (out.isUnsigned) v.remove_suffix(1);
+    const bool hex = v.size() > 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X');
+    const int base = hex ? 16 : v.size() > 1 && v[0] == '0' ? 8 : 10;
+    uint64_t value = 0;
+    for (const char c : v.substr(hex ? 2 : 0)) {
+        const int digit = isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                : isxdigit(static_cast<unsigned char>(c))        ? (c | 32) - 'a' + 10
+                                                                 : 99;
+        if (digit >= base) return false; // 1.5, 1e9
+        value = value * base + digit;
+        if (value > UINT32_MAX) return false;
+    }
+    out.bits = static_cast<uint32_t>(value);
+    return true;
+}
+
+/** @brief  Whether a float has room for a number. @param bits the number @return true if so */
+bool fitsFloat(uint32_t bits) {
+    return static_cast<uint64_t>(static_cast<float>(bits)) == bits;
+}
+
+/**
+ * @brief  An expression for a number that keeps all its bits
+ * @param  bits the number
+ * @param  isUnsigned its type: uint or int
+ * @return the text
+ */
+std::string exactInteger(uint32_t bits, bool isUnsigned) {
+    return std::string(isUnsigned ? "floatBitsToUint" : "floatBitsToInt") + "(uintBitsToFloat(" +
+            std::to_string(bits) + "u))";
+}
+
+/**
+ * @brief  Finds the numbers in a piece of a shader that have to be written differently
+ * @param  t its tokens
+ * @param  edits gets the changes, in order
+ * @param  names constants with such numbers: uses of them are replaced, too
+ * @return nothing
+ */
+void planIntegers(const std::vector<Token>& t, std::vector<TableEdit>& edits,
+                  std::map<std::string_view, IntegerLiteral>& names) {
+    size_t statement = 0;
+    int square = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        const std::string_view v = t[i].text, before = i ? t[i - 1].text : "";
+        if (i && (before == ";" || before == "{" || before == "}")) statement = i;
+        if (v == "[") square++;
+        if (v == "]") square--;
+        const std::string_view first = t[statement].text;
+        const auto at = [&](size_t j) { return j < t.size() ? t[j].text : std::string_view(); };
+        IntegerLiteral n{};
+        if (first == "const" && i == statement) {
+            /* const [precision] uint K = 2654435769u; */
+            size_t j = i + 1;
+            if (at(j) == "highp" || at(j) == "mediump" || at(j) == "lowp") j++;
+            if ((at(j) == "uint" || at(j) == "int") && isWord(at(j + 1)) && at(j + 2) == "=" &&
+                readInteger(at(j + 3), n) && at(j + 4) == ";" && !fitsFloat(n.bits)) {
+                n.isUnsigned = at(j) == "uint";
+                names[t[j + 1].text] = n;
+            }
         }
-        if (e - digit == 8 && src[digit] >= '8' && !part(e) && !(i > 0 && part(i - 1)) &&
-            !directive) {
-            const std::string text = "int(" + src.substr(i, e - i) + "u)";
-            src.replace(i, e - i, text);
-            i += text.size();
-            count++;
-        } else {
-            i = e;
+        /* These have to stay constants. */
+        const bool constant = first == "const" || first == "layout" || first == "case" || square > 0;
+        /* uint(-7) and uint(~0) become 0, uint(0xFFFFFFFF) isn't accepted. */
+        if (v == "uint" && at(i + 1) == "(" && !constant) {
+            const bool minus = at(i + 2) == "-", inverse = at(i + 2) == "~";
+            const size_t j = i + 2 + (minus || inverse);
+            if (readInteger(at(j), n) && at(j + 1) == ")" &&
+                ((minus && n.bits) || inverse || n.bits > INT32_MAX || !fitsFloat(n.bits))) {
+                const uint32_t bits = minus ? 0u - n.bits : inverse ? ~n.bits : n.bits;
+                edits.push_back({t[i].begin, t[j + 1].end, exactInteger(bits, true)});
+                i = j + 1;
+                continue;
+            }
+        }
+        if (readInteger(v, n)) {
+            if (constant) {
+                if (!n.isUnsigned && n.bits > INT32_MAX) {
+                    edits.push_back({t[i].begin, t[i].end, "int(" + std::string(v) + "u)"});
+                }
+            } else if (!fitsFloat(n.bits) || (!n.isUnsigned && n.bits > INT32_MAX)) {
+                edits.push_back({t[i].begin, t[i].end, exactInteger(n.bits, n.isUnsigned)});
+            }
+            continue;
+        }
+        const auto k = names.find(v);
+        if (k == names.end() || constant) continue;
+        if (isWord(before) && before != "return" && before != "else" && before != "in") {
+            names.erase(k); // another variable with this name
+            continue;
+        }
+        edits.push_back({t[i].begin, t[i].end, exactInteger(k->second.bits, k->second.isUnsigned)});
+    }
+}
+
+} // namespace
+
+size_t keepIntegerLiterals(std::string& src) {
+    if (src.find("#version 3") == std::string::npos) return 0;
+    std::vector<TableEdit> edits;
+    std::map<std::string_view, IntegerLiteral> names;
+    planIntegers(tokenize(src), edits, names);
+    /* The same in macros, unless #if could need them as numbers. */
+    const bool conditions = src.find("#if ") != std::string::npos || src.find("#elif") != std::string::npos;
+    for (size_t i = src.find("#define "); i != std::string::npos && !conditions;
+         i = src.find("#define ", i + 8)) {
+        const size_t end = std::min(src.find('\n', i), src.size());
+        const std::string line = src.substr(i + 8, end - i - 8);
+        std::vector<TableEdit> inside;
+        std::map<std::string_view, IntegerLiteral> none;
+        planIntegers(tokenize(line), inside, none);
+        for (TableEdit& e : inside) {
+            edits.push_back({e.begin + i + 8, e.end + i + 8, std::move(e.text)});
         }
     }
-    return count;
+    std::sort(edits.begin(), edits.end(),
+              [](const TableEdit& a, const TableEdit& b) { return a.begin > b.begin; });
+    for (const TableEdit& e : edits) src.replace(e.begin, e.end - e.begin, e.text);
+    return edits.size();
 }
 
 size_t dropUnknownPragmas(std::string& src) {

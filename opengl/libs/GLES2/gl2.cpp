@@ -426,8 +426,9 @@ GLenum glGetGraphicsResetStatusKHR(void) {
  *   constants makes the compiler end the app. The accesses become functions that choose
  *   the value with ?: (see shader_rewrite.cpp).
  *
- * - Adreno 3xx: 0xFFFFFFFF without a u and unknown #pragma lines make the compiler refuse
- *   the shader, although both are allowed (see shader_rewrite.cpp).
+ * - Adreno 3xx: whole numbers that a float has no room for lose their last digits, e.g. in
+ *   random functions, uint(-1) is 0, and 0xFFFFFFFF without a u or an unknown #pragma line
+ *   makes the compiler refuse the shader (see shader_rewrite.cpp).
  *
  * Each rewrite only happens when the current driver needs it.
  */
@@ -531,7 +532,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         hasBitsToUint = hasBitsToUint || p.find("floatBitsToUint") != std::string_view::npos;
         hasTable = hasTable || p.find("](") != std::string_view::npos ||
                 p.find("] (") != std::string_view::npos;
-        hasHex = hasHex || p.find("0x") != std::string_view::npos;
+        hasHex = hasHex || p.find("int") != std::string_view::npos ||
+                p.find("0x") != std::string_view::npos;
         hasPragma = hasPragma || p.find("pragma") != std::string_view::npos;
     }
     if (!hasEssl3 && !hasFlow && !hasUniform && !hasElse && !hasPosition && !hasBitsToUint &&
@@ -544,7 +546,8 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
     const bool highp = hasUniform && (quirks & kQuirkHighpUniformBlocks);
     const bool chains = hasElse && (quirks & kQuirkFlattenIfChains);
     const bool pool = hasPosition && (quirks & kQuirkPoolVertexLiterals);
-    const bool bits = hasBitsToUint && (quirks & kQuirkFloatBitsToUint);
+    // Our own cure for whole numbers uses it, too.
+    const bool bits = (hasBitsToUint || hasHex) && (quirks & kQuirkFloatBitsToUint);
     const bool copy = hasUniform && (quirks & kQuirkCopyBlockOperands);
     const bool tables = hasTable && (quirks & kQuirkConstantTables);
     const bool parser = (hasHex || hasPragma) && (quirks & kQuirkStrictParser);
@@ -577,7 +580,7 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
         }
     }
     if (parser) {
-        android::gles::markLargeLiterals(src);
+        android::gles::keepIntegerLiterals(src);
     }
     if (chains) {
         if (const size_t n = android::gles::flattenIfElseChains(src)) {

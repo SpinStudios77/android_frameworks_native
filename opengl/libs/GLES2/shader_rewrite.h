@@ -142,14 +142,17 @@ size_t copyUniformBlockOperands(std::string& src);
 size_t replaceConstantTables(std::string& src);
 
 /**
- * @brief  Writes 0xFFFFFFFF as int(0xFFFFFFFFu), and all others with the highest bit set.
+ * @brief  Makes whole numbers keep all their digits.
  *
- * GLSL ES allows them as signed numbers; the compiler for Adreno 3xx ends with "Integer overflow".
+ * The compiler for Adreno 3xx rounds them like floats: 1013904223u becomes 1013904192, which ruins
+ * the usual random functions. It makes uint(-1) and uint(~0) 0, and refuses 0xFFFFFFFF without a u
+ * ("Integer overflow"). floatBitsToUint(uintBitsToFloat(n)) is right everywhere except in constant
+ * expressions; uses of constants with such a number are replaced, too.
  *
  * @param  src shader source, modified in place (GLSL ES 3.00 and later).
- * @return number of literals changed.
+ * @return number of places changed.
  */
-size_t markLargeLiterals(std::string& src);
+size_t keepIntegerLiterals(std::string& src);
 
 /**
  * @brief  Blanks #pragma lines, except those for STDGL.
