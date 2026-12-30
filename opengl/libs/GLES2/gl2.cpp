@@ -29,6 +29,7 @@
 
 #include "../hooks.h"
 #include "astc_emulation.h"
+#include "blit_order.h"
 #include "shader_rewrite.h"
 #include "../egl_impl.h"
 
@@ -448,6 +449,7 @@ enum : int {
     kQuirkPoolVertexLiterals = 1 << 4,
     kQuirkFloatBitsToUint = 1 << 5,
     kQuirkCopyBlockOperands = 1 << 6,
+    kQuirkBlitOrder = 1 << 7, // not about shaders, see blit_order.h
 };
 
 static int shaderSourceQuirks() {
@@ -468,7 +470,7 @@ static int shaderSourceQuirks() {
         if (strncmp(renderer, "Adreno (TM) 3", strlen("Adreno (TM) 3")) == 0) {
             q |= kQuirkControlFlow | kQuirkHighpUniformBlocks | kQuirkFlattenIfChains |
                     kQuirkPoolVertexLiterals | kQuirkFloatBitsToUint |
-                    kQuirkCopyBlockOperands;
+                    kQuirkCopyBlockOperands | kQuirkBlitOrder;
             ALOGI("glShaderSource: %s, simplifying loops and switches, flattening long "
                   "if/else chains, promoting uniform block members to highp and copying "
                   "them for pow() etc., pooling vertex shader literals, replacing "
@@ -716,4 +718,83 @@ void glTexStorage3DEXT(GLenum target, GLsizei levels, GLenum internalformat, GLs
                                                depth);
     }
     __glTexStorage3DEXT(target, levels, internalformat, width, height, depth);
+}
+
+/*
+ * glBlitFramebuffer() and the uploads are wrapped because the Adreno 3xx driver doesn't keep them
+ * in order (see blit_order.h).
+ */
+
+extern "C" {
+void __glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
+                         GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+void __glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                    GLint border, GLenum format, GLenum type, const void* pixels);
+void __glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                       GLsizei height, GLenum format, GLenum type, const void* pixels);
+void __glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                    GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels);
+void __glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                       GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                       const void* pixels);
+}
+
+/**
+ * @brief glBlitFramebuffer(), which remembers its source if the driver forgets it.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0,
+                       GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {
+    __glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+    if ((mask & GL_COLOR_BUFFER_BIT) && (shaderSourceQuirks() & kQuirkBlitOrder)) {
+        android::gles::noteBlitSource();
+    }
+}
+
+/**
+ * @brief glTexImage2D(), after the blits that still need the texture as it was.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                  GLint border, GLenum format, GLenum type, const void* pixels) {
+    android::gles::awaitBlits(target);
+    __glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+}
+
+/**
+ * @brief glTexSubImage2D(), after the blits that still need the texture as it was.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                     GLsizei height, GLenum format, GLenum type, const void* pixels) {
+    android::gles::awaitBlits(target);
+    __glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+}
+
+/**
+ * @brief glTexImage3D(), after the blits that still need the texture as it was.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexImage3D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                  GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels) {
+    android::gles::awaitBlits(target);
+    __glTexImage3D(target, level, internalformat, width, height, depth, border, format, type,
+                   pixels);
+}
+
+/**
+ * @brief glTexSubImage3D(), after the blits that still need the texture as it was.
+ * @param see OpenGL ES.
+ * @return nothing.
+ */
+void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                     GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                     const void* pixels) {
+    android::gles::awaitBlits(target);
+    __glTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type,
+                      pixels);
 }
