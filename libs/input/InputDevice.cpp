@@ -198,9 +198,7 @@ InputDeviceInfo::InputDeviceInfo(const InputDeviceInfo& other)
         mKeyboardLayoutInfo(other.mKeyboardLayoutInfo),
         mSources(other.mSources),
         mKeyboardType(other.mKeyboardType),
-        mKeyCharacterMap(other.mKeyCharacterMap
-                                 ? std::make_unique<KeyCharacterMap>(*other.mKeyCharacterMap)
-                                 : nullptr),
+        mKeyCharacterMap(other.mKeyCharacterMap),
         mUsiVersion(other.mUsiVersion),
         mAssociatedDisplayId(other.mAssociatedDisplayId),
         mEnabled(other.mEnabled),
@@ -224,9 +222,7 @@ InputDeviceInfo& InputDeviceInfo::operator=(const InputDeviceInfo& other) {
     mKeyboardLayoutInfo = other.mKeyboardLayoutInfo;
     mSources = other.mSources;
     mKeyboardType = other.mKeyboardType;
-    mKeyCharacterMap = other.mKeyCharacterMap
-            ? std::make_unique<KeyCharacterMap>(*other.mKeyCharacterMap)
-            : nullptr;
+    mKeyCharacterMap = other.mKeyCharacterMap;
     mUsiVersion = other.mUsiVersion;
     mAssociatedDisplayId = other.mAssociatedDisplayId;
     mEnabled = other.mEnabled;

@@ -319,11 +319,16 @@ public:
 
     inline const InputDeviceViewBehavior& getViewBehavior() const { return mViewBehavior; }
 
-    inline void setKeyCharacterMap(std::unique_ptr<KeyCharacterMap> value) {
+    inline void setKeyCharacterMap(std::shared_ptr<const KeyCharacterMap> value) {
         mKeyCharacterMap = std::move(value);
     }
 
     inline const KeyCharacterMap* getKeyCharacterMap() const { return mKeyCharacterMap.get(); }
+
+    /** Like getKeyCharacterMap(), for those who keep it: nobody changes it any more, so nobody has to copy it. */
+    inline const std::shared_ptr<const KeyCharacterMap>& getSharedKeyCharacterMap() const {
+        return mKeyCharacterMap;
+    }
 
     inline void setVibrator(bool hasVibrator) { mHasVibrator = hasVibrator; }
     inline bool hasVibrator() const { return mHasVibrator; }
@@ -364,7 +369,9 @@ private:
     std::optional<KeyboardLayoutInfo> mKeyboardLayoutInfo;
     uint32_t mSources;
     int32_t mKeyboardType;
-    std::unique_ptr<KeyCharacterMap> mKeyCharacterMap;
+    // Shared by all copies of this description: it has hundreds of entries, and there are about ten copies of the description of each device
+    // whenever one changes, as when the screen goes on or off. Copying it as well took 50 ms on an old phone.
+    std::shared_ptr<const KeyCharacterMap> mKeyCharacterMap;
     std::optional<InputDeviceUsiVersion> mUsiVersion;
     ui::LogicalDisplayId mAssociatedDisplayId{ui::LogicalDisplayId::INVALID};
     bool mEnabled;
